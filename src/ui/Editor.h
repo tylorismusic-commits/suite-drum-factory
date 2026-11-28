@@ -57,6 +57,7 @@ class Editor
     void selectInstrument(int samplerIndex);
     void openEDrumWizard();
     void openSaveConfigurationPrompt();
+    void setDarkThemeForTest(bool dark) { setDarkTheme(dark); }
 
     struct ZoneInfo
     {

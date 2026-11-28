@@ -2338,6 +2338,8 @@ void Editor::applyTheme(const Theme &newTheme)
         instDampKnob->setTheme(theme);
         instDampKnob->setAccentColour(theme.accentWarm);
     }
+    if (instBleedKnob != nullptr)
+        instBleedKnob->setTheme(theme);
     if (masterVolumeKnob != nullptr)
     {
         masterVolumeKnob->setTheme(theme);

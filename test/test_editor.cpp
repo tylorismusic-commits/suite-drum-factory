@@ -82,6 +82,30 @@ int main (int argc, char** argv)
             return 0;
         }
 
+        if (juce::String (viewEnv).equalsIgnoreCase ("lightbleed"))
+        {
+            proc.loadFactoryKit();
+            for (auto* child : pluginEditor->getChildren())
+                if (auto* ed = dynamic_cast<glorp::Editor*> (child))
+                {
+                    ed->setDarkThemeForTest (false);
+                    ed->setViewMode (glorp::Editor::EditorView::kitView);
+                    break;
+                }
+
+            auto image = pluginEditor->createComponentSnapshot (pluginEditor->getLocalBounds());
+            juce::File out ("test/docs/light_bleed.png");
+            out.deleteFile();
+            juce::FileOutputStream fos (out);
+            if (fos.openedOk())
+            {
+                juce::PNGImageFormat png;
+                png.writeImageToStream (image, fos);
+                std::cout << "Saved light bleed snapshot to: " << out.getFullPathName().toStdString() << std::endl;
+            }
+            return 0;
+        }
+
         if (juce::String (viewEnv).equalsIgnoreCase ("configprompt-save"))
         {
             for (auto* child : pluginEditor->getChildren())

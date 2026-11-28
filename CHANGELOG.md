@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 - 2026-11-28
+
+- Fix the instrument BLEED knob keeping its dark-theme colours after switching
+  to the light theme. Theme changes now repaint the bleed knob like the other
+  instrument knobs.
+
 ## 0.1.7 - 2026-11-28
 
 - Pack installation now shows progress inside the plugin instead of blocking the
