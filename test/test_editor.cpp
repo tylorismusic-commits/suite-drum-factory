@@ -82,6 +82,117 @@ int main (int argc, char** argv)
             return 0;
         }
 
+        if (juce::String (viewEnv).equalsIgnoreCase ("configprompt-save"))
+        {
+            for (auto* child : pluginEditor->getChildren())
+                if (auto* ed = dynamic_cast<glorp::Editor*> (child))
+                {
+                    ed->openSaveConfigurationPrompt();
+
+                    std::function<bool (juce::Component*)> clickSave = [&] (juce::Component* c) -> bool
+                    {
+                        for (auto* sub : c->getChildren())
+                        {
+                            if (auto* b = dynamic_cast<juce::TextButton*> (sub))
+                                if (b->getButtonText() == "SAVE")
+                                {
+                                    b->triggerClick();
+                                    return true;
+                                }
+                            if (clickSave (sub))
+                                return true;
+                        }
+                        return false;
+                    };
+                    std::cout << "config-save clicked=" << clickSave (ed) << std::endl;
+
+                    struct StopAfter : public juce::Timer
+                    {
+                        void timerCallback() override
+                        {
+                            stopTimer();
+                            juce::MessageManager::getInstance()->stopDispatchLoop();
+                        }
+                    };
+                    StopAfter stopper;
+                    stopper.startTimer (1000);
+                    juce::MessageManager::getInstance()->runDispatchLoop();
+
+                    std::cout << "config-save configs=" << proc.getFactoryConfigurations().size() << std::endl;
+                    break;
+                }
+            return 0;
+        }
+
+        if (juce::String (viewEnv).equalsIgnoreCase ("configprompt"))
+        {
+            for (auto* child : pluginEditor->getChildren())
+                if (auto* ed = dynamic_cast<glorp::Editor*> (child))
+                {
+                    ed->openSaveConfigurationPrompt();
+                    break;
+                }
+
+            auto image = pluginEditor->createComponentSnapshot (pluginEditor->getLocalBounds());
+            juce::File out ("test/docs/config_prompt.png");
+            out.deleteFile();
+            juce::FileOutputStream fos (out);
+            if (fos.openedOk())
+            {
+                juce::PNGImageFormat png;
+                png.writeImageToStream (image, fos);
+                std::cout << "Saved config prompt snapshot to: " << out.getFullPathName().toStdString() << std::endl;
+            }
+            return 0;
+        }
+
+        if (juce::String (viewEnv).equalsIgnoreCase ("factoryexpansion-async"))
+        {
+            const auto* expansionPath = std::getenv ("GLORP_EXPANSION_PACK");
+            const auto* cymbalModule = std::getenv ("GLORP_CYMBALS_MODULE");
+
+            for (auto* child : pluginEditor->getChildren())
+                if (auto* ed = dynamic_cast<glorp::Editor*> (child))
+                {
+                    if (expansionPath != nullptr)
+                        ed->filesDropped ({juce::String (expansionPath)}, 0, 0);
+
+                    struct StopAfter : public juce::Timer
+                    {
+                        void timerCallback() override
+                        {
+                            stopTimer();
+                            juce::MessageManager::getInstance()->stopDispatchLoop();
+                        }
+                    };
+                    StopAfter stopper;
+                    stopper.startTimer (15000);
+                    juce::MessageManager::getInstance()->runDispatchLoop();
+
+                    if (cymbalModule != nullptr)
+                        proc.setFactoryCymbalsModule (juce::String (cymbalModule));
+
+                    std::cout << "async modules:";
+                    for (const auto& module : glorp::factory::modules())
+                        std::cout << " " << module.id << (module.cymbals ? "[cymbals]" : "");
+                    std::cout << std::endl;
+                    std::cout << "async cymbals=" << proc.getFactoryCymbalsModule().toStdString()
+                              << " error=" << proc.getLastKitError().toStdString() << std::endl;
+
+                    auto image = pluginEditor->createComponentSnapshot (pluginEditor->getLocalBounds());
+                    juce::File out ("test/docs/factory_expansion_async.png");
+                    out.deleteFile();
+                    juce::FileOutputStream fos (out);
+                    if (fos.openedOk())
+                    {
+                        juce::PNGImageFormat png;
+                        png.writeImageToStream (image, fos);
+                    }
+                    break;
+                }
+            return 0;
+        }
+
         if (juce::String (viewEnv).equalsIgnoreCase ("factoryexpansion"))
         {
             const auto* basePath = std::getenv ("GLORP_FACTORY_PACK");
@@ -94,7 +205,11 @@ int main (int argc, char** argv)
                     if (basePath != nullptr)
                         ed->filesDropped ({juce::String (basePath)}, 0, 0);
                     if (expansionPath != nullptr)
-                        ed->filesDropped ({juce::String (expansionPath)}, 0, 0);
+                    {
+                        juce::String installMessage;
+                        ed->installFactoryPackForTest (juce::File (expansionPath), installMessage);
+                        std::cout << "install: " << installMessage.toStdString() << std::endl;
+                    }
 
                     std::cout << "modules:";
                     for (const auto& module : glorp::factory::modules())

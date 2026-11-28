@@ -115,7 +115,8 @@ bool extractTarPack(const juce::File &pack,
                     const juce::File &docsDir,
                     juce::String &packManifest,
                     int &extracted,
-                    juce::String &error)
+                    juce::String &error,
+                    const std::function<void(double, const juce::String &)> &progress)
 {
     juce::FileInputStream input(pack);
     if (!input.openedOk())
@@ -123,6 +124,14 @@ bool extractTarPack(const juce::File &pack,
         error = "Could not open the pack archive.";
         return false;
     }
+
+    const auto totalBytes = std::max<juce::int64>(1, pack.getSize());
+    const auto report = [&](const juce::String &label)
+    {
+        if (progress)
+            progress(juce::jlimit(0.0, 1.0, static_cast<double>(input.getPosition()) / static_cast<double>(totalBytes)),
+                     label);
+    };
 
     char header[512];
     juce::String longName;
@@ -217,6 +226,7 @@ bool extractTarPack(const juce::File &pack,
                 }
                 packManifest = juce::String::fromUTF8(static_cast<const char *>(data.getData()),
                                                       static_cast<int>(size));
+                report("Reading pack manifest");
             }
             else if (isKit || isDoc)
             {
@@ -259,6 +269,7 @@ bool extractTarPack(const juce::File &pack,
                         return false;
                     }
                     remaining -= got;
+                    report("Extracting " + base);
                 }
                 output->flush();
                 output.reset();
@@ -297,9 +308,255 @@ bool extractTarPack(const juce::File &pack,
         }
     }
 
+    report("Pack extracted");
     return true;
 }
 } // namespace
+
+//==============================================================================
+class Editor::InstallOverlay : public juce::Component
+{
+  public:
+    explicit InstallOverlay(Editor &ownerIn) : owner(ownerIn)
+    {
+        juce::ignoreUnused(owner);
+        setInterceptsMouseClicks(true, true);
+        setAlwaysOnTop(true);
+
+        addAndMakeVisible(okButton);
+        addChildComponent(nameEditor);
+        addChildComponent(saveButton);
+        addChildComponent(cancelButton);
+
+        okButton.setVisible(false);
+        saveButton.setVisible(false);
+        cancelButton.setVisible(false);
+
+        okButton.onClick = [this] { setVisible(false); };
+        saveButton.onClick = [this] { acceptPrompt(); };
+        cancelButton.onClick = [this] { cancelPrompt(); };
+        nameEditor.onReturnKey = [this] { acceptPrompt(); };
+        nameEditor.onEscapeKey = [this] { cancelPrompt(); };
+        nameEditor.setMultiLine(false);
+        nameEditor.setReturnKeyStartsNewLine(false);
+        nameEditor.setSelectAllWhenFocused(true);
+    }
+
+    void setTheme(const Theme &newTheme)
+    {
+        theme = newTheme;
+
+        auto styleButton = [this](juce::TextButton &button)
+        {
+            button.setColour(juce::TextButton::buttonColourId, theme.panelEdge);
+            button.setColour(juce::TextButton::buttonOnColourId, theme.accent);
+            button.setColour(juce::TextButton::textColourOffId, theme.ink);
+            button.setColour(juce::TextButton::textColourOnId, theme.background);
+        };
+        styleButton(okButton);
+        styleButton(saveButton);
+        styleButton(cancelButton);
+
+        nameEditor.setColour(juce::TextEditor::backgroundColourId, theme.trough);
+        nameEditor.setColour(juce::TextEditor::textColourId, theme.ink);
+        nameEditor.setColour(juce::TextEditor::outlineColourId, theme.panelEdge);
+        nameEditor.setColour(juce::TextEditor::focusedOutlineColourId, theme.accent);
+        nameEditor.setColour(juce::TextEditor::highlightColourId, theme.accent.withAlpha(0.35f));
+        nameEditor.setColour(juce::TextEditor::highlightedTextColourId, theme.ink);
+        nameEditor.setFont(uiFont(14.0f));
+
+        repaint();
+    }
+
+    void showProgress(const juce::String &newTitle, const juce::String &newStatus, double newProgress)
+    {
+        mode = Mode::progress;
+        title = newTitle;
+        status = newStatus;
+        progress = juce::jlimit(0.0, 1.0, newProgress);
+        onSave = {};
+        setPromptControlsVisible(false);
+        okButton.setVisible(false);
+        setVisible(true);
+        toFront(true);
+        resized();
+        repaint();
+    }
+
+    void showResult(bool wasSuccessful, const juce::String &newTitle, const juce::String &message)
+    {
+        mode = Mode::result;
+        title = newTitle;
+        status = message;
+        successful = wasSuccessful;
+        onSave = {};
+        setPromptControlsVisible(false);
+        okButton.setVisible(true);
+        setVisible(true);
+        toFront(true);
+        resized();
+        repaint();
+    }
+
+    void showPrompt(const juce::String &newTitle,
+                    const juce::String &message,
+                    const juce::String &initialText,
+                    std::function<void(const juce::String &)> acceptCallback)
+    {
+        mode = Mode::prompt;
+        title = newTitle;
+        status = message;
+        onSave = std::move(acceptCallback);
+        okButton.setVisible(false);
+        setPromptControlsVisible(true);
+        nameEditor.setText(initialText, juce::dontSendNotification);
+        setVisible(true);
+        toFront(true);
+        resized();
+        repaint();
+        nameEditor.grabKeyboardFocus();
+        nameEditor.selectAll();
+    }
+
+    void paint(juce::Graphics &g) override
+    {
+        g.fillAll(theme.background.withAlpha(0.88f));
+
+        const auto card = cardBounds().toFloat();
+        g.setColour(juce::Colours::black.withAlpha(0.35f));
+        g.fillRoundedRectangle(card.translated(0.0f, 5.0f), 14.0f);
+        g.setColour(theme.panel);
+        g.fillRoundedRectangle(card, 14.0f);
+        g.setColour(mode == Mode::result ? (successful ? theme.accent : theme.warning) : theme.panelEdge);
+        g.drawRoundedRectangle(card.reduced(0.5f), 14.0f, mode == Mode::result ? 2.0f : 1.0f);
+
+        auto inner = card.reduced(26.0f).toNearestInt();
+        g.setColour(theme.ink);
+        g.setFont(displayFont(25.0f));
+        g.drawFittedText(title, inner.removeFromTop(34), juce::Justification::centredLeft, 1, 0.8f);
+
+        g.setColour(theme.inkSoft);
+        g.setFont(uiFont(13.0f));
+
+        if (mode == Mode::prompt)
+        {
+            g.drawFittedText(status, inner.removeFromTop(58), juce::Justification::topLeft, 3, 0.9f);
+            return;
+        }
+
+        const int statusHeight = mode == Mode::result ? inner.getHeight() - 46 : inner.getHeight() - 54;
+        g.drawFittedText(status,
+                         inner.removeFromTop(juce::jmax(20, statusHeight)),
+                         juce::Justification::topLeft,
+                         mode == Mode::result ? 7 : 5,
+                         0.9f);
+
+        if (mode == Mode::result)
+        {
+            g.setColour(successful ? theme.accent : theme.warning);
+            g.setFont(uiFont(11.0f).boldened());
+            g.drawText(successful ? "COMPLETE" : "FAILED",
+                       inner.removeFromBottom(28),
+                       juce::Justification::centredLeft,
+                       false);
+        }
+        else
+        {
+            auto bar = inner.removeFromBottom(16).toFloat();
+            g.setColour(theme.trough);
+            g.fillRoundedRectangle(bar, 8.0f);
+            if (progress > 0.0)
+            {
+                g.setColour(theme.accent);
+                g.fillRoundedRectangle(bar.withWidth(bar.getWidth() * static_cast<float>(progress)), 8.0f);
+            }
+            g.setColour(theme.inkSoft);
+            g.setFont(uiFont(11.0f).boldened());
+            g.drawText(juce::String(juce::roundToInt(progress * 100.0)) + "%",
+                       inner.removeFromBottom(18),
+                       juce::Justification::centredRight,
+                       false);
+        }
+    }
+
+    void resized() override
+    {
+        auto card = cardBounds();
+
+        if (mode == Mode::prompt)
+        {
+            nameEditor.setBounds(card.getX() + 26, card.getY() + 112,
+                                 card.getWidth() - 52, 30);
+            cancelButton.setBounds(card.getRight() - 196, card.getBottom() - 44, 86, 30);
+            saveButton.setBounds(card.getRight() - 104, card.getBottom() - 44, 78, 30);
+        }
+        else
+        {
+            okButton.setBounds(card.getRight() - 112, card.getBottom() - 44, 86, 30);
+        }
+    }
+
+  private:
+    enum class Mode
+    {
+        progress,
+        result,
+        prompt
+    };
+
+    juce::Rectangle<int> cardBounds() const
+    {
+        const int w = juce::jlimit(360, 560, getWidth() - 80);
+        const int h = juce::jlimit(240, 340, getHeight() - 80);
+        return getLocalBounds().withSizeKeepingCentre(w, h);
+    }
+
+    void setPromptControlsVisible(bool visible)
+    {
+        nameEditor.setVisible(visible);
+        saveButton.setVisible(visible);
+        cancelButton.setVisible(visible);
+    }
+
+    void acceptPrompt()
+    {
+        if (mode != Mode::prompt)
+            return;
+
+        const auto name = nameEditor.getText().trim();
+        if (name.isEmpty())
+        {
+            status = "Enter a name for this configuration.";
+            repaint();
+            return;
+        }
+
+        auto callback = onSave;
+        onSave = {};
+        setVisible(false);
+        if (callback)
+            callback(name);
+    }
+
+    void cancelPrompt()
+    {
+        onSave = {};
+        setVisible(false);
+    }
+
+    Editor &owner;
+    Theme theme = Theme::suite();
+    juce::TextButton okButton {"OK"};
+    juce::TextButton saveButton {"SAVE"};
+    juce::TextButton cancelButton {"CANCEL"};
+    juce::TextEditor nameEditor;
+    juce::String title {"Installing Suite Pack"};
+    juce::String status;
+    double progress = 0.0;
+    Mode mode = Mode::progress;
+    bool successful = true;
+    std::function<void(const juce::String &)> onSave;
+};
 
 //==============================================================================
 class AccentColourPicker : public juce::Component
@@ -1905,6 +2162,10 @@ Editor::Editor(PluginProcessor &p) : processor(p)
         }
     };
 
+    installOverlay = std::make_unique<InstallOverlay>(*this);
+    addChildComponent(*installOverlay);
+    installOverlay->setTheme(theme);
+
     processor.addListener(this);
     kitView.setMouseClickGrabsKeyboardFocus(false);
     scope.setInterceptsMouseClicks(false, false);
@@ -2011,6 +2272,8 @@ bool Editor::shouldDropFilesWhenDraggedExternally(const juce::DragAndDropTarget:
 void Editor::applyTheme(const Theme &newTheme)
 {
     theme = newTheme;
+    if (installOverlay != nullptr)
+        installOverlay->setTheme(theme);
     glorp::setCleanStyleEnabled(theme.cleanStyle);
     glorp::setMinimalStyleEnabled(theme.minimalStyle);
 
@@ -2667,36 +2930,31 @@ void Editor::showFactoryConfigMenu()
                        });
 }
 
+void Editor::openSaveConfigurationPrompt()
+{
+    promptSaveFactoryConfiguration();
+}
+
 void Editor::promptSaveFactoryConfiguration()
 {
-    auto *alert = new juce::AlertWindow("Save Configuration",
-                                        "Name this kit configuration:",
-                                        juce::AlertWindow::QuestionIcon,
-                                        this);
-    alert->setLookAndFeel(&getLookAndFeel());
-    alert->addTextEditor("name", "My Kit", "Configuration Name");
-    alert->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
-    alert->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    if (installOverlay == nullptr)
+        return;
 
     juce::Component::SafePointer<Editor> safeThis(this);
-    alert->enterModalState(true,
-                           juce::ModalCallbackFunction::create(
-                               [safeThis, alert](int result)
-                               {
-                                   if (result == 1 && safeThis != nullptr)
-                                   {
-                                       const auto name = alert->getTextEditorContents("name").trim();
-                                       if (name.isNotEmpty())
-                                       {
-                                           const auto path = safeThis->processor.saveFactoryConfiguration(name);
-                                           safeThis->statusText = path.isNotEmpty()
-                                                                      ? "Saved configuration '" + name + "'"
-                                                                      : "Could not save configuration";
-                                           safeThis->repaint();
-                                       }
-                                   }
-                                   delete alert;
-                               }));
+    installOverlay->showPrompt(
+        "Save Configuration",
+        "Name this kit configuration:",
+        "My Kit",
+        [safeThis](const juce::String &name)
+        {
+            if (safeThis == nullptr)
+                return;
+
+            const auto path = safeThis->processor.saveFactoryConfiguration(name);
+            safeThis->statusText = path.isNotEmpty() ? "Saved configuration '" + name + "'"
+                                                     : "Could not save configuration";
+            safeThis->repaint();
+        });
 }
 
 void Editor::showFactoryPiecesMenu()
@@ -2908,19 +3166,7 @@ void Editor::filesDropped(const juce::StringArray &files, int /*x*/, int /*y*/)
         const auto ext = file.getFileExtension().toLowerCase();
         if (ext == ".suitefactory")
         {
-            juce::String message;
-            setMouseCursor(juce::MouseCursor::WaitCursor);
-            const bool ok = installFactoryPack(file, message);
-            setMouseCursor(juce::MouseCursor::NormalCursor);
-
-            juce::AlertWindow::showMessageBoxAsync(ok ? juce::AlertWindow::InfoIcon
-                                                      : juce::AlertWindow::WarningIcon,
-                                                   ok ? "Suite Pack Installed"
-                                                      : "Suite Pack Problem",
-                                                   message,
-                                                   "OK",
-                                                   this);
-            repaint();
+            startFactoryPackInstall(file);
             return;
         }
         if (ext == ".glorpkit" || ext == ".zip" || ext == ".xml")
@@ -2931,11 +3177,16 @@ void Editor::filesDropped(const juce::StringArray &files, int /*x*/, int /*y*/)
     }
 }
 
-bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
+bool Editor::extractFactoryPackFiles(const juce::File &pack,
+                                     const juce::File &configDir,
+                                     PackInstallData &data,
+                                     const std::function<void(double, const juce::String &)> &progress)
 {
+    data = {};
+
     if (!pack.existsAsFile())
     {
-        message = "The selected factory pack could not be found.";
+        data.error = "The selected factory pack could not be found.";
         return false;
     }
 
@@ -2956,7 +3207,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
                                             + (isZip ? "ZIP" : (isTar ? "tar" : "unknown")) + ")");
     if (!isZip && !isTar)
     {
-        message = "This file is not a valid Suite factory pack.";
+        data.error = "This file is not a valid Suite factory pack.";
         DebugLog::instance().logInfo("PACK", "Rejected: unrecognised archive header.");
         return false;
     }
@@ -2966,16 +3217,16 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     constexpr juce::int64 zip32Limit = 4LL * 1024 * 1024 * 1024;
     if (isZip && pack.getSize() >= zip32Limit)
     {
-        message = "This ZIP is larger than the supported 4 GB limit.\n"
-                  "Rebuild it with PACK_FORMAT=tar (the release builder does this automatically).";
+        data.error = "This ZIP is larger than the supported 4 GB limit.\n"
+                     "Rebuild it with PACK_FORMAT=tar (the release builder does this automatically).";
         DebugLog::instance().logInfo("PACK", "Rejected: ZIP archive is too large for ZIP32.");
         return false;
     }
 
-    auto kitsDir = processor.getSettings().getConfigDirectory().getChildFile("kits");
+    auto kitsDir = configDir.getChildFile("kits");
     if (!kitsDir.createDirectory())
     {
-        message = "Could not create the kit folder:\n" + kitsDir.getFullPathName();
+        data.error = "Could not create the kit folder:\n" + kitsDir.getFullPathName();
         return false;
     }
 
@@ -2983,21 +3234,51 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     const auto requiredBytes = pack.getSize() + 256LL * 1024 * 1024;
     if (freeBytes > 0 && requiredBytes > freeBytes)
     {
-        message = "Not enough free disk space to install this pack.\n"
-                  "Required: " + juce::File::descriptionOfSizeInBytes(requiredBytes)
-                  + "\nFree: " + juce::File::descriptionOfSizeInBytes(freeBytes);
+        data.error = "Not enough free disk space to install this pack.\n"
+                     "Required: " + juce::File::descriptionOfSizeInBytes(requiredBytes)
+                     + "\nFree: " + juce::File::descriptionOfSizeInBytes(freeBytes);
         DebugLog::instance().logInfo("PACK", "Rejected: insufficient disk space.");
         return false;
     }
 
-    auto docsDir = processor.getSettings().getConfigDirectory().getChildFile("pack_docs")
-                       .getChildFile(pack.getFileNameWithoutExtension());
+    auto docsDir = configDir.getChildFile("pack_docs").getChildFile(pack.getFileNameWithoutExtension());
+
+    const auto report = [&](double value, const juce::String &label)
+    {
+        if (progress)
+            progress(juce::jlimit(0.0, 1.0, value), label);
+    };
 
     int extracted = 0;
     juce::String packManifest;
+
     if (isZip)
     {
         juce::ZipFile zip(pack);
+        if (zip.getNumEntries() <= 0)
+        {
+            data.error = "Could not read the ZIP archive.";
+            return false;
+        }
+
+        juce::int64 totalBytes = 0;
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+        {
+            auto *entry = zip.getEntry(i);
+            if (entry == nullptr)
+                continue;
+
+            const auto originalName = juce::String(entry->filename).replaceCharacter('\\', '/');
+            const auto name = juce::File(originalName).getFileName();
+            if (name.equalsIgnoreCase("pack.txt") || name.endsWithIgnoreCase(".glorpkit")
+                || isPackNotice(originalName, name))
+                totalBytes += std::max<juce::int64>(0, entry->uncompressedSize);
+        }
+        totalBytes = std::max<juce::int64>(1, totalBytes);
+        juce::int64 doneBytes = 0;
+
+        juce::HeapBlock<char> buffer(1 << 20);
+
         for (int i = 0; i < zip.getNumEntries(); ++i)
         {
             auto *entry = zip.getEntry(i);
@@ -3010,17 +3291,19 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
             {
                 if (entry->uncompressedSize > 1024 * 1024)
                 {
-                    message = "The pack.txt manifest is too large.";
+                    data.error = "The pack.txt manifest is too large.";
                     return false;
                 }
 
                 std::unique_ptr<juce::InputStream> input(zip.createStreamForEntry(i));
                 if (input == nullptr)
                 {
-                    message = "Could not read pack.txt from this pack.";
+                    data.error = "Could not read pack.txt from this pack.";
                     return false;
                 }
                 packManifest = input->readEntireStreamAsString();
+                doneBytes += std::max<juce::int64>(0, entry->uncompressedSize);
+                report(static_cast<double>(doneBytes) / static_cast<double>(totalBytes), "Reading pack manifest");
                 continue;
             }
 
@@ -3031,8 +3314,8 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
 
             if (isDoc && !docsDir.createDirectory())
             {
-                message = "Could not create the pack documentation folder:\n"
-                          + docsDir.getFullPathName();
+                data.error = "Could not create the pack documentation folder:\n"
+                             + docsDir.getFullPathName();
                 return false;
             }
 
@@ -3041,7 +3324,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
             std::unique_ptr<juce::InputStream> input(zip.createStreamForEntry(i));
             if (input == nullptr)
             {
-                message = "Could not read " + name + " from this pack.";
+                data.error = "Could not read " + name + " from this pack.";
                 return false;
             }
 
@@ -3050,15 +3333,33 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
                 auto output = std::make_unique<juce::FileOutputStream>(temp);
                 if (!output->openedOk())
                 {
-                    message = "Could not write " + temp.getFullPathName();
+                    data.error = "Could not write " + temp.getFullPathName();
                     return false;
                 }
-                if (!output->writeFromInputStream(*input, -1))
+
+                juce::int64 remaining = std::max<juce::int64>(0, entry->uncompressedSize);
+                while (remaining > 0)
                 {
-                    output.reset();
-                    temp.deleteFile();
-                    message = "Could not extract " + name + ".";
-                    return false;
+                    const int chunk = static_cast<int>(std::min<juce::int64>(remaining, 1 << 20));
+                    const int got = input->read(buffer.getData(), chunk);
+                    if (got <= 0)
+                    {
+                        output.reset();
+                        temp.deleteFile();
+                        data.error = "The pack archive is truncated.";
+                        return false;
+                    }
+                    if (!output->write(buffer.getData(), static_cast<size_t>(got)))
+                    {
+                        output.reset();
+                        temp.deleteFile();
+                        data.error = "Could not write " + temp.getFullPathName();
+                        return false;
+                    }
+                    remaining -= got;
+                    doneBytes += got;
+                    report(static_cast<double>(doneBytes) / static_cast<double>(totalBytes),
+                           "Extracting " + name);
                 }
                 output->flush();
             }
@@ -3068,7 +3369,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
             if (!temp.moveFileTo(target))
             {
                 temp.deleteFile();
-                message = "Could not install " + target.getFullPathName();
+                data.error = "Could not install " + target.getFullPathName();
                 return false;
             }
             if (isKit)
@@ -3076,7 +3377,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
                 if (target.getSize() <= 0)
                 {
                     target.deleteFile();
-                    message = "The pack contains an empty kit archive: " + name;
+                    data.error = "The pack contains an empty kit archive: " + name;
                     return false;
                 }
                 ++extracted;
@@ -3085,11 +3386,9 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     }
     else
     {
-        juce::String error;
-        if (!extractTarPack(pack, kitsDir, docsDir, packManifest, extracted, error))
+        if (!extractTarPack(pack, kitsDir, docsDir, packManifest, extracted, data.error, progress))
         {
-            message = error;
-            DebugLog::instance().logInfo("PACK", "Tar extraction failed: " + error);
+            DebugLog::instance().logInfo("PACK", "Tar extraction failed: " + data.error);
             return false;
         }
     }
@@ -3097,17 +3396,38 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     DebugLog::instance().logInfo("PACK", "Extracted " + juce::String(extracted) + " kit archive(s).");
     if (extracted == 0)
     {
-        message = "No .glorpkit files were found in this pack.";
+        data.error = "No .glorpkit files were found in this pack.";
         return false;
     }
+
+    data.extracted = extracted;
+    data.manifest = packManifest;
+    report(1.0, "Pack extracted");
+    return true;
+}
+
+bool Editor::finishFactoryPackInstall(PackInstallData data, juce::String &message, bool interactive)
+{
+    if (!data.error.isEmpty())
+    {
+        packInstallActive = false;
+        message = data.error;
+        DebugLog::instance().logInfo("PACK", "Install failed: " + message);
+        if (interactive)
+            showPackOverlayResult(false, "Suite Pack Problem", message);
+        return false;
+    }
+
+    if (interactive)
+        showPackOverlayProgress("Installing Suite Pack", "Registering expansion...", 0.97);
 
     juce::String registeredId;
     juce::String registeredName;
     juce::String registeredKit;
     bool manifestRejected = false;
-    if (packManifest.isNotEmpty())
+    if (data.manifest.isNotEmpty())
     {
-        for (const auto &line : juce::StringArray::fromLines(packManifest))
+        for (const auto &line : juce::StringArray::fromLines(data.manifest))
         {
             const auto trimmed = line.trim();
             if (trimmed.isEmpty() || trimmed.startsWithChar('#'))
@@ -3128,8 +3448,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
         }
 
         const auto normalisedId = registeredId.trim().toLowerCase();
-        registeredId = normalisedId.retainCharacters(
-            "abcdefghijklmnopqrstuvwxyz0123456789-_");
+        registeredId = normalisedId.retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789-_");
         const bool cleanId = registeredId == normalisedId;
         const bool cleanKit = juce::File(registeredKit).getFileName() == registeredKit
                               && !registeredKit.contains("..")
@@ -3152,7 +3471,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
         {
             auto packsDir = processor.getSettings().getConfigDirectory().getChildFile("factory_packs");
             if (!packsDir.createDirectory()
-                || !packsDir.getChildFile(registeredId + ".txt").replaceWithText(packManifest))
+                || !packsDir.getChildFile(registeredId + ".txt").replaceWithText(data.manifest))
             {
                 manifestRejected = true;
                 registeredId.clear();
@@ -3187,7 +3506,7 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     // that full pack arrives, land on Studio Mix for the intended first-run
     // experience. An expansion pack never overrides the current selection.
     bool loaded = false;
-    if (packManifest.isEmpty() && selectionIsNakedOnly(processor.getFactorySelection()))
+    if (data.manifest.isEmpty() && selectionIsNakedOnly(processor.getFactorySelection()))
     {
         for (const auto &configuration : processor.getFactoryConfigurations())
             if (configuration.id == "studio" && allModulesAvailable(configuration.selection))
@@ -3215,8 +3534,8 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
         }
     }
 
-    message = "Installed " + juce::String(extracted) + " factory kit"
-              + (extracted == 1 ? "" : "s") + ".";
+    message = "Installed " + juce::String(data.extracted) + " factory kit"
+              + (data.extracted == 1 ? "" : "s") + ".";
     if (registeredName.isNotEmpty())
     {
         message += "\nRegistered expansion '" + registeredName + "'.";
@@ -3235,8 +3554,103 @@ bool Editor::installFactoryPack(const juce::File &pack, juce::String &message)
     else
         message += "\nAdd the Naked Drums base pack to build the factory.";
 
+    packInstallActive = false;
     kitChanged();
+
+    if (interactive)
+        showPackOverlayResult(true, "Suite Pack Installed", message);
+    else
+        statusText = message;
+
+    DebugLog::instance().logInfo("PACK", message);
     return true;
+}
+
+void Editor::startFactoryPackInstall(const juce::File &pack)
+{
+    if (packInstallActive)
+        return;
+
+    packInstallActive = true;
+    showPackOverlayProgress("Installing Suite Pack", "Opening " + pack.getFileName(), 0.0);
+
+    auto safeThis = juce::Component::SafePointer<Editor>(this);
+    auto configDir = processor.getSettings().getConfigDirectory();
+    auto lastPercent = std::make_shared<std::atomic<int>>(-1);
+
+    const bool launched = juce::Thread::launch(
+        [safeThis, pack, configDir, lastPercent]()
+        {
+            PackInstallData data;
+            const auto progress = [safeThis, lastPercent](double value, const juce::String &status)
+            {
+                const int percent = juce::roundToInt(value * 100.0);
+                if (lastPercent->exchange(percent) == percent)
+                    return;
+
+                juce::MessageManager::callAsync(
+                    [safeThis, value, status]
+                    {
+                        if (safeThis != nullptr)
+                            safeThis->updateFactoryPackProgress(value, status);
+                    });
+            };
+
+            const bool ok = Editor::extractFactoryPackFiles(pack, configDir, data, progress);
+            if (!ok && data.error.isEmpty())
+                data.error = "Could not install the suite pack.";
+
+            juce::MessageManager::callAsync(
+                [safeThis, data = std::move(data)]() mutable
+                {
+                    if (safeThis == nullptr)
+                        return;
+
+                    juce::String message;
+                    safeThis->finishFactoryPackInstall(std::move(data), message, true);
+                });
+        });
+
+    if (!launched)
+    {
+        packInstallActive = false;
+        showPackOverlayResult(false, "Suite Pack Problem", "Could not start the pack installer.");
+    }
+}
+
+bool Editor::installFactoryPackSync(const juce::File &pack, juce::String &message)
+{
+    PackInstallData data;
+    if (!extractFactoryPackFiles(pack, processor.getSettings().getConfigDirectory(), data, {}))
+    {
+        message = data.error;
+        return false;
+    }
+    return finishFactoryPackInstall(std::move(data), message, false);
+}
+
+bool Editor::installFactoryPackForTest(const juce::File &pack, juce::String &message)
+{
+    return installFactoryPackSync(pack, message);
+}
+
+void Editor::updateFactoryPackProgress(double progress, const juce::String &status)
+{
+    showPackOverlayProgress("Installing Suite Pack", status, progress);
+}
+
+void Editor::showPackOverlayProgress(const juce::String &title,
+                                     const juce::String &status,
+                                     double progress)
+{
+    if (installOverlay != nullptr)
+        installOverlay->showProgress(title, status, progress);
+}
+
+void Editor::showPackOverlayResult(bool success, const juce::String &title, const juce::String &message)
+{
+    if (installOverlay != nullptr)
+        installOverlay->showResult(success, title, message);
 }
 
 //==============================================================================
@@ -3503,34 +3917,27 @@ juce::PopupMenu Editor::buildPresetsMenu()
 
 void Editor::promptSaveMapPreset()
 {
-    auto *alert = new juce::AlertWindow(
-        "Save MIDI Map Preset", "Enter a name for this MIDI mapping preset:", juce::AlertWindow::QuestionIcon, this);
-    alert->setLookAndFeel(&getLookAndFeel());
-    alert->addTextEditor("presetName", processor.suggestedPresetSaveName(), "Preset Name");
-    alert->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
-    alert->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    if (installOverlay == nullptr)
+        return;
 
     juce::Component::SafePointer<Editor> safeThis(this);
-    alert->enterModalState(true,
-                           juce::ModalCallbackFunction::create(
-                               [safeThis, alert](int result)
-                               {
-                                   if (result == 1 && safeThis != nullptr)
-                                   {
-                                       const auto name = alert->getTextEditorContents("presetName").trim();
-                                       if (name.isNotEmpty())
-                                       {
-                                           const auto savedPath = safeThis->processor.saveCustomMapPreset(name);
-                                           if (savedPath.isNotEmpty())
-                                           {
-                                               safeThis->updateInstrumentDisplay();
-                                               safeThis->statusText = "Saved preset '" + name + "'";
-                                               safeThis->repaint();
-                                           }
-                                       }
-                                   }
-                                   delete alert;
-                               }));
+    installOverlay->showPrompt(
+        "Save MIDI Map Preset",
+        "Enter a name for this MIDI mapping preset:",
+        processor.suggestedPresetSaveName(),
+        [safeThis](const juce::String &name)
+        {
+            if (safeThis == nullptr)
+                return;
+
+            const auto savedPath = safeThis->processor.saveCustomMapPreset(name);
+            if (savedPath.isNotEmpty())
+            {
+                safeThis->updateInstrumentDisplay();
+                safeThis->statusText = "Saved preset '" + name + "'";
+                safeThis->repaint();
+            }
+        });
 }
 
 juce::PopupMenu Editor::buildMidiMenu()
@@ -4938,6 +5345,9 @@ void Editor::resized()
     const auto b = getLocalBounds();
     const int w = b.getWidth();
     const int h = b.getHeight();
+
+    if (installOverlay != nullptr)
+        installOverlay->setBounds(b);
 
     if (theme.minimalStyle)
     {

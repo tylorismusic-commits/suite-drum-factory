@@ -56,6 +56,7 @@ class Editor
 
     void selectInstrument(int samplerIndex);
     void openEDrumWizard();
+    void openSaveConfigurationPrompt();
 
     struct ZoneInfo
     {
@@ -96,14 +97,39 @@ class Editor
     void parentHierarchyChanged() override;
 
     void startExternalMidiDrag(juce::Component *source, const juce::File &file);
+    bool installFactoryPackForTest(const juce::File &pack, juce::String &message);
     bool shouldDropFilesWhenDraggedExternally(const juce::DragAndDropTarget::SourceDetails &sourceDetails,
                                               juce::StringArray &files,
                                               bool &canMoveFiles) override;
 
   private:
+    struct PackInstallData
+    {
+        int extracted = 0;
+        juce::String manifest;
+        juce::String error;
+    };
+
+    class InstallOverlay;
+
     void kitChanged() override;
     void parametersChanged() override;
     void busRoutingChanged() override;
+
+    static bool extractFactoryPackFiles(const juce::File &pack,
+                                        const juce::File &configDir,
+                                        PackInstallData &data,
+                                        const std::function<void(double, const juce::String &)> &progress);
+    void startFactoryPackInstall(const juce::File &pack);
+    bool finishFactoryPackInstall(PackInstallData data, juce::String &message, bool interactive);
+    bool installFactoryPackSync(const juce::File &pack, juce::String &message);
+    void updateFactoryPackProgress(double progress, const juce::String &status);
+    void showPackOverlayProgress(const juce::String &title,
+                                 const juce::String &status,
+                                 double progress);
+    void showPackOverlayResult(bool success,
+                               const juce::String &title,
+                               const juce::String &message);
 
     void updateOpenGlAttachment();
     void syncTopLevelWindowTheme();
@@ -139,7 +165,6 @@ class Editor
 
     void armLearn(int samplerIndex);
     void promptLoadKitFile();
-    bool installFactoryPack(const juce::File &pack, juce::String &message);
     void promptSaveMapPreset();
     void showFactoryPiecesMenu();
     void showFactoryConfigMenu();
@@ -468,6 +493,8 @@ class Editor
 
     class LayerDrawer;
     std::unique_ptr<LayerDrawer> layerDrawer;
+    std::unique_ptr<InstallOverlay> installOverlay;
+    bool packInstallActive = false;
     int layerDrawerSlot = -1;
 
     CurveButton instCurveButton;

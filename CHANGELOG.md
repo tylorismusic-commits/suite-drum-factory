@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7 - 2026-11-28
+
+- Pack installation now shows progress inside the plugin instead of blocking the
+  editor and opening a separate success dialog. Large packs (including the full
+  factory pack) are extracted on a background thread with a progress bar,
+  percentage and status line.
+- Success and failure are shown in an in-plugin result card with an OK button,
+  so tiled window managers cannot hide the message behind the plugin.
+- Added a synchronous pack-install test path for automated expansion tests.
+
 ## 0.1.6 - 2026-11-28
 
 - Build the VST3 and LV2 with a real MIDI output bus (`NEEDS_MIDI_OUTPUT`).
