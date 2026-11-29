@@ -9,6 +9,8 @@ installed expansion pack.
 **Current release: 0.1.8.** This repository is the Suite Drum Factory product
 fork, separate from Suite Drums Glorp.
 
+**User manual:** [Suite Drum Factory (PDF)](docs/Suite-Drum-Factory-Manual.pdf) · [Markdown source](docs/manual.md)
+
 The plugin is sample-free by default. Factory samples are distributed separately
 as drag-in `.suitefactory` packs; see [Expansion packs](docs/EXPANSIONS.md) and
 `NOTICE.md`.
