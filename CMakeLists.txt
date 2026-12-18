@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SuiteDrumFactory VERSION 0.1.8 LANGUAGES C CXX)
+project(SuiteDrumFactory VERSION 0.1.9 LANGUAGES C CXX)
 
 #==================================================================================
 # Options
@@ -9,6 +9,7 @@ project(SuiteDrumFactory VERSION 0.1.8 LANGUAGES C CXX)
 option(GLORP_BUILD_VST3        "Build the VST3 target"        ON)
 option(GLORP_BUILD_CLAP        "Build the CLAP target (experimental)" OFF)
 option(GLORP_BUILD_LV2         "Build the LV2 target (Linux only)" ON)
+option(GLORP_BUILD_STANDALONE  "Build the standalone Suite Drum Factory app" ON)
 option(GLORP_BUILD_KIT_EDITOR  "Build standalone GlorpKit editor application" ON)
 option(GLORP_BUILD_TESTS       "Build the headless test suite" ON)
 
@@ -92,9 +93,13 @@ elseif(GLORP_BUILD_LV2 AND GLORP_IS_WINDOWS)
     message(WARNING "LV2 is not supported on Windows; disabling GLORP_BUILD_LV2")
 endif()
 
+if(GLORP_BUILD_STANDALONE)
+    list(APPEND GLORP_PLUGIN_FORMATS Standalone)
+endif()
+
 
 if(NOT GLORP_PLUGIN_FORMATS)
-    message(FATAL_ERROR "At least one of GLORP_BUILD_VST3 / GLORP_BUILD_CLAP / GLORP_BUILD_LV2 must be ON")
+    message(FATAL_ERROR "At least one of GLORP_BUILD_VST3 / GLORP_BUILD_CLAP / GLORP_BUILD_LV2 / GLORP_BUILD_STANDALONE must be ON")
 endif()
 
 #==================================================================================
@@ -121,6 +126,7 @@ juce_add_binary_data(GlorpDrumsAssets
         assets/crash_2.png
         assets/ride.png
         assets/suite_drums_icon.png
+        assets/factory_app_icon.png
         assets/suite_kit_studio_icon.png
         assets/suite_logo.png
         assets/drumstructor_kit.png
@@ -146,7 +152,7 @@ juce_add_plugin(GlorpDrums
     NEEDS_MIDI_OUTPUT       TRUE
     IS_MIDI_EFFECT          FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    ICON_BIG                assets/suite_drums_icon.png
+    ICON_BIG                assets/factory_app_icon.png
 )
 
 string(REPLACE ";" "," GLORP_PLUGIN_FORMATS_STR "${GLORP_PLUGIN_FORMATS}")

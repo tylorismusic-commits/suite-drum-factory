@@ -106,6 +106,10 @@ struct InsertSlot
     InsertEq eq;
     LimiterProcessor limiter;
     ClipperProcessor clipper;
+    double sampleRate = 48000.0;
+    float compEnv = 1.0f;
+    float driveLpL = 0.0f;
+    float driveLpR = 0.0f;
     bool prepared = false;
 };
 

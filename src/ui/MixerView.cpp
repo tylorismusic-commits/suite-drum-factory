@@ -66,6 +66,139 @@ const char *eqBandLongName(int band)
     return names[static_cast<size_t>(juce::jlimit(0, eqBandCount - 1, band))];
 }
 
+juce::File insertPresetDirectory()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile(config::CONFIG_DIR_NAME)
+        .getChildFile("insert_presets");
+}
+
+struct BuiltInInsertPreset
+{
+    juce::String fileName;
+    juce::String displayName;
+    InsertType type = InsertType::none;
+    std::array<float, maxInsertParams> values {};
+};
+
+std::array<float, maxInsertParams> defaultValuesForInsert(InsertType type)
+{
+    InsertSlot slot;
+    slot.setType(type);
+    return slot.values;
+}
+
+std::vector<BuiltInInsertPreset> builtInInsertPresets()
+{
+    std::vector<BuiltInInsertPreset> presets;
+
+    auto add = [&presets](InsertType type, const char *fileStem, const char *name,
+                          std::initializer_list<std::pair<int, float>> overrides)
+    {
+        BuiltInInsertPreset preset;
+        preset.fileName = juce::String(fileStem) + ".xml";
+        preset.displayName = name;
+        preset.type = type;
+        preset.values = defaultValuesForInsert(type);
+        for (const auto &[index, value] : overrides)
+            if (index >= 0 && index < maxInsertParams)
+                preset.values[static_cast<size_t>(index)] = value;
+        presets.push_back(std::move(preset));
+    };
+
+    // EQ presets (drum-mix starting points).
+    add(InsertType::eq, "Kick_Weight_EQ", "Kick Weight",
+        {{eqParamFreq(0), 30.0f}, {eqParamGain(1), 2.5f}, {eqParamFreq(3), 400.0f},
+         {eqParamGain(3), -1.5f}, {eqParamGain(6), 0.5f}, {eqParamFreq(7), 16000.0f}});
+    add(InsertType::eq, "Snare_Crack_EQ", "Snare Crack",
+        {{eqParamFreq(0), 70.0f}, {eqParamGain(1), 1.0f}, {eqParamFreq(3), 650.0f},
+         {eqParamGain(3), -2.0f}, {eqParamGain(6), 2.5f}, {eqParamFreq(7), 18000.0f}});
+    add(InsertType::eq, "Room_Air_EQ", "Room Air",
+        {{eqParamFreq(0), 150.0f}, {eqParamGain(1), -1.5f}, {eqParamFreq(3), 2500.0f},
+         {eqParamGain(3), -1.0f}, {eqParamGain(6), 1.0f}, {eqParamFreq(7), 14000.0f}});
+    add(InsertType::eq, "Tom_Punch_EQ", "Tom Punch",
+        {{eqParamFreq(0), 50.0f}, {eqParamGain(1), 2.0f}, {eqParamFreq(3), 500.0f},
+         {eqParamGain(3), -1.5f}, {eqParamGain(6), 1.0f}, {eqParamFreq(7), 16000.0f}});
+
+    // Compressor presets.
+    add(InsertType::compressor, "Drum_Bus_Glue_COMP", "Drum Bus Glue",
+        {{0, -18.0f}, {1, 2.0f}, {2, 20.0f}, {3, 160.0f}, {4, 1.5f}, {5, 0.7f}, {6, 6.0f}});
+    add(InsertType::compressor, "Snare_Punch_COMP", "Snare Punch",
+        {{0, -20.0f}, {1, 4.0f}, {2, 8.0f}, {3, 90.0f}, {4, 2.5f}, {5, 0.85f}, {6, 4.0f}});
+    add(InsertType::compressor, "Parallel_Smash_COMP", "Parallel Smash",
+        {{0, -32.0f}, {1, 10.0f}, {2, 1.0f}, {3, 70.0f}, {4, 8.0f}, {5, 0.35f}, {6, 2.0f}});
+    add(InsertType::compressor, "Kick_Control_COMP", "Kick Control",
+        {{0, -16.0f}, {1, 3.0f}, {2, 25.0f}, {3, 110.0f}, {4, 1.5f}, {5, 0.8f}, {6, 5.0f}});
+
+    // Drive presets.
+    add(InsertType::drive, "Tape_Warmth_DRIVE", "Tape Warmth", {{0, 0.10f}, {1, 0.0f}, {2, 2.0f}});
+    add(InsertType::drive, "Console_Push_DRIVE", "Console Push", {{0, 0.20f}, {1, -1.0f}, {2, 1.0f}});
+    add(InsertType::drive, "Crunch_DRIVE", "Crunch", {{0, 0.45f}, {1, -3.0f}, {2, 0.0f}});
+
+    // Transient presets.
+    add(InsertType::transient, "Punchy_Snare_TRANSIENT", "Punchy Snare", {{0, 0.35f}, {1, -0.10f}});
+    add(InsertType::transient, "Tight_Kick_TRANSIENT", "Tight Kick", {{0, 0.20f}, {1, -0.25f}});
+    add(InsertType::transient, "Room_Bloom_TRANSIENT", "Room Bloom", {{0, -0.10f}, {1, 0.25f}});
+
+    // Limiter presets.
+    add(InsertType::limiter, "Transparent_Safety_LIMITER", "Transparent Safety", {{0, -0.5f}, {1, 120.0f}});
+    add(InsertType::limiter, "Bus_Control_LIMITER", "Bus Control", {{0, -1.5f}, {1, 80.0f}});
+
+    // Clipper presets.
+    add(InsertType::clipper, "Soft_Mix_Clip_CLIPPER", "Soft Mix Clip", {{0, 0.25f}, {1, -0.8f}});
+    add(InsertType::clipper, "Kick_Edge_CLIPPER", "Kick Edge", {{0, 0.45f}, {1, -1.0f}});
+
+    return presets;
+}
+
+juce::String makeInsertPresetXml(InsertType type, const std::array<float, maxInsertParams> &values,
+                                 const juce::String &name, bool builtIn)
+{
+    juce::XmlElement xml("InsertPreset");
+    xml.setAttribute("type", static_cast<int>(type));
+    xml.setAttribute("bypass", 0);
+    xml.setAttribute("name", name);
+    if (builtIn)
+    {
+        xml.setAttribute("builtin", 1);
+        xml.setAttribute("version", 1);
+    }
+    for (int i = 0; i < maxInsertParams; ++i)
+        xml.setAttribute("v" + juce::String(i), static_cast<double>(values[static_cast<size_t>(i)]));
+    return xml.toString();
+}
+
+void ensureBuiltInInsertPresets()
+{
+    auto dir = insertPresetDirectory();
+    if (!dir.createDirectory())
+        return;
+
+    for (const auto &preset : builtInInsertPresets())
+    {
+        const auto file = dir.getChildFile(preset.fileName);
+        bool shouldWrite = !file.existsAsFile();
+        if (!shouldWrite)
+        {
+            auto existing = juce::XmlDocument::parse(file);
+            shouldWrite = existing != nullptr && existing->getBoolAttribute("builtin", false)
+                          && existing->getIntAttribute("version", 0) < 1;
+        }
+        if (shouldWrite)
+            file.replaceWithText(makeInsertPresetXml(preset.type, preset.values, preset.displayName, true));
+    }
+}
+
+void applyInsertPresetValues(PluginProcessor &processor, bool bus, int channel, int slot, InsertType type,
+                             const std::array<float, maxInsertParams> &values)
+{
+    auto &sampler = processor.getSampler();
+    sampler.setInsertType(bus, channel, slot, type);
+    const int count = insertParamCount(type);
+    for (int i = 0; i < count; ++i)
+        sampler.setInsertValue(bus, channel, slot, i, values[static_cast<size_t>(i)]);
+}
+
 class InsertTypePicker : public juce::Component
 {
   public:
@@ -317,8 +450,7 @@ MixerView::ChannelStripComponent::ChannelStripComponent(MixerView &o, PluginProc
     fxBtn.onClick = [this]()
     {
         owner.closePopups();
-        if (owner.insertRackPopup != nullptr)
-            owner.insertRackPopup->open(false, channelIndex_);
+        owner.openChannelFX(channelIndex_);
     };
     addAndMakeVisible(fxBtn);
 
@@ -451,7 +583,6 @@ void MixerView::ChannelStripComponent::updateFromState()
     busBtn.setButtonText(b == 0 ? "SUMS" : ("OUT " + juce::String(b * 2 + 1) + "/" + juce::String(b * 2 + 2)));
     busBtn.activeColour = (b == 0) ? juce::Colour(0xff4cc2a8) : juce::Colour(0xff3498db);
     busBtn.accentDriven = (b == 0);
-    busBtn.setActive(b > 0);
     busBtn.setActive(b > 0);
 
     repaint();
@@ -1109,13 +1240,424 @@ void MixerView::BusStripComponent::mouseDoubleClick(const juce::MouseEvent &)
     repaint();
 }
 
+//==============================================================================
+// InsertPresetBrowser
+//==============================================================================
+
+MixerView::InsertPresetBrowser::InsertPresetBrowser()
+{
+    closeBtn.onClick = [this]
+    {
+        close();
+        if (onClose)
+            onClose();
+    };
+    loadBtn.onClick = [this] { loadSelected(); };
+    saveBtn.onClick = [this] { saveCurrent(); };
+    refreshBtn.onClick = [this] { refresh(); };
+    addAndMakeVisible(closeBtn);
+    addAndMakeVisible(loadBtn);
+    addAndMakeVisible(saveBtn);
+    addAndMakeVisible(refreshBtn);
+
+    nameEditor.setTextToShowWhenEmpty("New preset name", theme.inkSoft);
+    nameEditor.setSelectAllWhenFocused(true);
+    addAndMakeVisible(nameEditor);
+
+    list.setRowHeight(30);
+    list.setMultipleSelectionEnabled(false);
+    list.setOutlineThickness(0);
+    list.setColour(juce::ListBox::backgroundColourId, theme.panel);
+    list.setColour(juce::ListBox::outlineColourId, theme.panelEdge);
+    addAndMakeVisible(list);
+    setVisible(false);
+    setInterceptsMouseClicks(true, true);
+}
+
+void MixerView::InsertPresetBrowser::open(const juce::File &directory)
+{
+    folder = directory;
+    ensureBuiltInInsertPresets();
+    refresh();
+    setVisible(true);
+    toFront(true);
+    resized();
+    repaint();
+}
+
+void MixerView::InsertPresetBrowser::close()
+{
+    setVisible(false);
+}
+
+void MixerView::InsertPresetBrowser::refresh()
+{
+    folder.createDirectory();
+    entries.clear();
+
+    if (folder.isDirectory())
+    {
+        auto files = folder.findChildFiles(juce::File::findFiles, false, "*.xml");
+        files.sort();
+        for (const auto &file : files)
+        {
+            auto xml = juce::XmlDocument::parse(file);
+            if (xml == nullptr || !xml->hasTagName("InsertPreset"))
+                continue;
+
+            const int typeInt = xml->getIntAttribute("type", 0);
+            if (typeInt <= 0 || typeInt >= static_cast<int>(InsertType::count))
+                continue;
+
+            Entry e;
+            e.file = file;
+            e.typeName = insertTypeName(static_cast<InsertType>(typeInt));
+            e.name = xml->getStringAttribute("name", file.getFileNameWithoutExtension());
+            e.builtIn = xml->getBoolAttribute("builtin", false);
+            entries.push_back(std::move(e));
+        }
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b)
+    {
+        return a.name.compareIgnoreCase(b.name) < 0;
+    });
+
+    list.updateContent();
+    if (!entries.empty())
+        list.selectRow(0, false, true);
+    repaint();
+}
+
+void MixerView::InsertPresetBrowser::setTheme(const Theme &t)
+{
+    theme = t;
+    closeBtn.setTheme(t);
+    loadBtn.setTheme(t);
+    saveBtn.setTheme(t);
+    refreshBtn.setTheme(t);
+    list.setColour(juce::ListBox::backgroundColourId, theme.panel);
+    list.setColour(juce::ListBox::outlineColourId, theme.panelEdge);
+    nameEditor.setColour(juce::TextEditor::backgroundColourId, theme.trough);
+    nameEditor.setColour(juce::TextEditor::textColourId, theme.ink);
+    nameEditor.setColour(juce::TextEditor::outlineColourId, theme.panelEdge);
+    nameEditor.setColour(juce::TextEditor::focusedOutlineColourId, theme.accent);
+    nameEditor.setColour(juce::TextEditor::highlightColourId, theme.accent.withAlpha(0.35f));
+    nameEditor.setTextToShowWhenEmpty("New preset name", theme.inkSoft);
+    repaint();
+}
+
+int MixerView::InsertPresetBrowser::getNumRows()
+{
+    return static_cast<int>(entries.size());
+}
+
+void MixerView::InsertPresetBrowser::paintListBoxItem(int row, juce::Graphics &g, int width, int height, bool selected)
+{
+    if (row < 0 || row >= static_cast<int>(entries.size()))
+        return;
+
+    const auto &e = entries[static_cast<size_t>(row)];
+    const juce::Rectangle<float> r(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+    g.setColour(selected ? theme.accent.withAlpha(0.28f) : (row % 2 == 0 ? theme.panel : theme.trough.withAlpha(0.45f)));
+    g.fillRect(r);
+    if (selected)
+    {
+        g.setColour(theme.accent);
+        g.fillRect(r.withWidth(3.0f));
+    }
+
+    g.setColour(theme.ink);
+    g.setFont(uiFont(11.0f));
+    g.drawText(e.name, r.withTrimmedLeft(10.0f).withTrimmedRight(130.0f).toNearestInt(),
+               juce::Justification::centredLeft, true);
+
+    g.setColour(theme.inkSoft);
+    g.setFont(uiFont(9.0f));
+    const auto typeW = juce::jmin(110.0f, r.getWidth() * 0.35f);
+    g.drawText(e.builtIn ? (e.typeName + "  BUILT-IN") : e.typeName,
+               r.withTrimmedLeft(r.getWidth() - typeW - 8.0f).withWidth(typeW).toNearestInt(),
+               juce::Justification::centredRight, false);
+}
+
+void MixerView::InsertPresetBrowser::listBoxItemDoubleClicked(int row, const juce::MouseEvent &)
+{
+    if (row >= 0 && row < static_cast<int>(entries.size()))
+    {
+        if (onLoad)
+            onLoad(entries[static_cast<size_t>(row)].file);
+    }
+}
+
+void MixerView::InsertPresetBrowser::returnKeyPressed(int row)
+{
+    if (row >= 0 && row < static_cast<int>(entries.size()))
+    {
+        if (onLoad)
+            onLoad(entries[static_cast<size_t>(row)].file);
+    }
+}
+
+void MixerView::InsertPresetBrowser::selectedRowsChanged(int row)
+{
+    loadBtn.setEnabled(row >= 0 && row < static_cast<int>(entries.size()));
+}
+
+void MixerView::InsertPresetBrowser::loadSelected()
+{
+    const int row = list.getSelectedRow();
+    if (row >= 0 && row < static_cast<int>(entries.size()) && onLoad)
+        onLoad(entries[static_cast<size_t>(row)].file);
+}
+
+void MixerView::InsertPresetBrowser::saveCurrent()
+{
+    if (!onSaveCurrent)
+        return;
+
+    auto stem = nameEditor.getText().trim();
+    if (stem.isEmpty())
+        stem = "My_Preset";
+    stem = stem.retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_")
+               .trim()
+               .replaceCharacter(' ', '_');
+    if (stem.isEmpty())
+        stem = "My_Preset";
+
+    auto file = folder.getChildFile(stem + ".xml");
+    if (file.existsAsFile())
+    {
+        auto existing = juce::XmlDocument::parse(file);
+        if (existing != nullptr && existing->getBoolAttribute("builtin", false))
+            file = folder.getChildFile(stem + "_custom.xml");
+    }
+
+    onSaveCurrent(file);
+    refresh();
+    nameEditor.clear();
+}
+
+void MixerView::InsertPresetBrowser::paint(juce::Graphics &g)
+{
+    const auto r = getLocalBounds().toFloat().reduced(1.0f);
+    g.setColour(theme.background.withAlpha(0.98f));
+    g.fillRoundedRectangle(r, 8.0f);
+    drawSketchRect(g, r, theme.panelEdge, 1.6f, 315);
+
+    auto header = r.withHeight(40.0f).reduced(8.2f, 4.0f);
+    g.setColour(theme.panel);
+    g.fillRoundedRectangle(header, 5.0f);
+
+    g.setColour(theme.ink);
+    g.setFont(displayFont(14.0f));
+    g.drawText("INSERT PRESETS FOLDER", static_cast<int>(header.getX() + 8.0f),
+               static_cast<int>(header.getY()), getWidth() - 190, 24, juce::Justification::centredLeft, false);
+
+    g.setColour(theme.inkSoft);
+    g.setFont(uiFont(8.5f));
+    g.drawFittedText(folder.getFullPathName(), 16, 42, getWidth() - 32, 16,
+                     juce::Justification::centredLeft, 1, 0.8f);
+}
+
+void MixerView::InsertPresetBrowser::resized()
+{
+    closeBtn.setBounds(getWidth() - 88, 12, 72, 24);
+    const int listY = 62;
+    const int bottomH = 64;
+    list.setBounds(16, listY, getWidth() - 32, juce::jmax(60, getHeight() - listY - bottomH - 14));
+
+    const int y = getHeight() - bottomH + 6;
+    nameEditor.setBounds(16, y, juce::jmax(120, getWidth() - 380), 28);
+    loadBtn.setBounds(16, y + 34, 84, 26);
+    saveBtn.setBounds(106, y + 34, 128, 26);
+    refreshBtn.setBounds(240, y + 34, 84, 26);
+}
+
+//==============================================================================
+// InsertRackPopup preset helpers
+//==============================================================================
+
+bool MixerView::InsertRackPopup::clipboardValid = false;
+InsertSlotState MixerView::InsertRackPopup::clipboardState {};
+
+void MixerView::InsertRackPopup::copySlot(int slot)
+{
+    clipboardState = processor.getSampler().getInsertState(busTarget, channel, slot);
+    clipboardValid = clipboardState.type != InsertType::none;
+}
+
+void MixerView::InsertRackPopup::pasteSlot(int slot)
+{
+    if (!clipboardValid)
+        return;
+    processor.getSampler().setInsertType(busTarget, channel, slot, clipboardState.type);
+    processor.getSampler().setInsertBypass(busTarget, channel, slot, clipboardState.bypass);
+    const int count = insertParamCount(clipboardState.type);
+    for (int i = 0; i < count; ++i)
+        processor.getSampler().setInsertValue(busTarget, channel, slot, i,
+                                              clipboardState.values[static_cast<size_t>(i)]);
+    if (selectedSlot == slot)
+        rebuildKnobs();
+}
+
+void MixerView::InsertRackPopup::openPresetBrowser(int slot)
+{
+    ensureBuiltInInsertPresets();
+    presetBrowserSlot = slot;
+    if (presetBrowser == nullptr)
+    {
+        presetBrowser = std::make_unique<InsertPresetBrowser>();
+        addChildComponent(*presetBrowser);
+    }
+    presetBrowser->setTheme(theme);
+    presetBrowser->onLoad = [this](const juce::File &file)
+    {
+        applyPresetFile(presetBrowserSlot, file);
+        if (presetBrowser != nullptr)
+            presetBrowser->close();
+    };
+    presetBrowser->onSaveCurrent = [this](const juce::File &file)
+    {
+        const auto state = processor.getSampler().getInsertState(busTarget, channel, presetBrowserSlot);
+        if (state.type == InsertType::none)
+            return;
+        file.replaceWithText(makeInsertPresetXml(state.type, state.values,
+                                                 file.getFileNameWithoutExtension(), false));
+    };
+    presetBrowser->onClose = [this]
+    {
+        if (presetBrowser != nullptr)
+            presetBrowser->close();
+    };
+    presetBrowser->open(insertPresetDirectory());
+    presetBrowser->setBounds(30, 20, juce::jmax(300, getWidth() - 60), juce::jmax(220, getHeight() - 40));
+    presetBrowser->toFront(true);
+    repaint();
+}
+
+void MixerView::InsertRackPopup::applyPresetFile(int slot, const juce::File &file)
+{
+    if (!file.existsAsFile())
+        return;
+    auto xml = juce::XmlDocument::parse(file);
+    if (xml == nullptr)
+        return;
+    const int typeInt = xml->getIntAttribute("type", 0);
+    if (typeInt <= 0 || typeInt >= static_cast<int>(InsertType::count))
+        return;
+    const auto type = static_cast<InsertType>(typeInt);
+    processor.getSampler().setInsertType(busTarget, channel, slot, type);
+    processor.getSampler().setInsertBypass(busTarget, channel, slot, xml->getIntAttribute("bypass", 0) != 0);
+    const int count = insertParamCount(type);
+    for (int i = 0; i < count; ++i)
+        processor.getSampler().setInsertValue(
+            busTarget, channel, slot, i,
+            static_cast<float>(xml->getDoubleAttribute("v" + juce::String(i), 0.0)));
+    if (selectedSlot == slot)
+        rebuildKnobs();
+    repaint();
+}
+
+void MixerView::InsertRackPopup::saveSlotPreset(int slot)
+{
+    openPresetBrowser(slot);
+}
+
+void MixerView::InsertRackPopup::loadSlotPreset(int slot)
+{
+    openPresetBrowser(slot);
+}
+
+void MixerView::InsertRackPopup::showSlotMenu(int slot)
+{
+    ensureBuiltInInsertPresets();
+    const auto state = processor.getSampler().getInsertState(busTarget, channel, slot);
+    juce::PopupMenu menu;
+    if (state.type != InsertType::none)
+    {
+        menu.addItem("Copy insert", true, false, [this, slot] { copySlot(slot); });
+        if (clipboardValid)
+            menu.addItem("Paste insert", true, false, [this, slot] { pasteSlot(slot); });
+        menu.addSeparator();
+
+        juce::PopupMenu builtin;
+        for (const auto &preset : builtInInsertPresets())
+        {
+            if (preset.type != state.type)
+                continue;
+            const auto values = preset.values;
+            const auto type = preset.type;
+            builtin.addItem(preset.displayName, [this, slot, type, values]
+            {
+                applyInsertPresetValues(processor, busTarget, channel, slot, type, values);
+                if (selectedSlot == slot)
+                    rebuildKnobs();
+                repaint();
+            });
+        }
+        if (builtin.getNumItems() > 0)
+        {
+            menu.addSubMenu("Built-in presets", builtin);
+            menu.addSeparator();
+        }
+        menu.addItem("Save insert preset...", true, false, [this, slot] { saveSlotPreset(slot); });
+    }
+    else if (clipboardValid)
+        menu.addItem("Paste insert", true, false, [this, slot] { pasteSlot(slot); });
+
+    menu.addItem("Browse preset folder...", true, false, [this, slot] { loadSlotPreset(slot); });
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withParentComponent(this));
+}
+
 MixerView::InsertRackPopup::InsertRackPopup(MixerView &o, PluginProcessor &p)
     : owner(o), processor(p)
 {
+    ensureBuiltInInsertPresets();
     closeBtn.onClick = [this] { close(); };
     closeBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2f2f34));
     closeBtn.setColour(juce::TextButton::textColourOffId, juce::Colour(0xfff2f2f0));
     addAndMakeVisible(closeBtn);
+    slotModeLadder.setLabels("HARD", "SOFT", "TAPE");
+    slotModeLadder.onChanged = [this](int mode)
+    {
+        const auto state = processor.getSampler().getInsertState(busTarget, channel, selectedSlot);
+        if (state.type != InsertType::drive)
+            return;
+        processor.getSampler().setInsertValue(busTarget, channel, selectedSlot, 2, static_cast<float>(mode));
+        repaint();
+    };
+    addChildComponent(slotModeLadder);
+
+    envPageButton.setClickingTogglesState(true);
+    envPageButton.setColour(juce::TextButton::buttonColourId, theme.panel);
+    envPageButton.setColour(juce::TextButton::buttonOnColourId, theme.accent);
+    envPageButton.setColour(juce::TextButton::textColourOffId, theme.ink);
+    envPageButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    envPageButton.onClick = [this] { setEnvPageVisible(envPageButton.getToggleState()); };
+    addChildComponent(envPageButton);
+
+    envAttackKnob = std::make_unique<Knob>("ATTACK", 0.0f, 500.0f, 0.0f, "ms");
+    envHoldKnob = std::make_unique<Knob>("HOLD", 0.0f, 1000.0f, 0.0f, "ms");
+    envDecayKnob = std::make_unique<Knob>("DECAY", 0.0f, 4000.0f, 0.0f, "ms");
+    auto bindEnvKnob = [this](Knob &knob, float MicStripParams::*field)
+    {
+        knob.setTheme(theme);
+        knob.onValueChanged = [this, field](float value)
+        {
+            auto params = getEnvParams();
+            params.*field = value;
+            setEnvParams(params);
+            repaint();
+        };
+        addChildComponent(knob);
+    };
+    bindEnvKnob(*envAttackKnob, &MicStripParams::envAttackMs);
+    bindEnvKnob(*envHoldKnob, &MicStripParams::envHoldMs);
+    bindEnvKnob(*envDecayKnob, &MicStripParams::envDecayMs);
+
+    presetBrowser = std::make_unique<InsertPresetBrowser>();
+    presetBrowser->setTheme(theme);
+    addChildComponent(*presetBrowser);
     setInterceptsMouseClicks(true, true);
 }
 
@@ -1125,6 +1667,18 @@ void MixerView::InsertRackPopup::open(bool bus, int channelIndex, int slot)
     channel = channelIndex;
     selectedSlot = juce::jlimit(0, InsertChain::slotCount - 1, slot);
     dragging = false;
+    if (presetBrowser != nullptr)
+        presetBrowser->close();
+    envPageVisible = false;
+    envPageButton.setToggleState(false, juce::dontSendNotification);
+    envPageButton.setVisible(isEnvAvailable());
+    envPageButton.setColour(juce::TextButton::buttonColourId, theme.panel);
+    envPageButton.setColour(juce::TextButton::buttonOnColourId, theme.accent);
+    envPageButton.setColour(juce::TextButton::textColourOffId, theme.ink);
+    envPageButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    envAttackKnob->setVisible(false);
+    envHoldKnob->setVisible(false);
+    envDecayKnob->setVisible(false);
     dragFrom = -1;
     dragTo = -1;
     rebuildKnobs();
@@ -1137,6 +1691,9 @@ void MixerView::InsertRackPopup::open(bool bus, int channelIndex, int slot)
 void MixerView::InsertRackPopup::close()
 {
     stopTimer();
+    if (presetBrowser != nullptr)
+        presetBrowser->close();
+    envPageVisible = false;
     setVisible(false);
     knobs.clear();
 }
@@ -1152,6 +1709,21 @@ void MixerView::InsertRackPopup::setTheme(const Theme &t)
     theme = t;
     closeBtn.setColour(juce::TextButton::buttonColourId, theme.panel);
     closeBtn.setColour(juce::TextButton::textColourOffId, theme.ink);
+    envPageButton.setColour(juce::TextButton::buttonColourId, theme.panel);
+    envPageButton.setColour(juce::TextButton::buttonOnColourId, theme.accent);
+    envPageButton.setColour(juce::TextButton::textColourOffId, theme.ink);
+    envPageButton.setColour(juce::TextButton::textColourOnId,
+                            theme.accent.getPerceivedBrightness() > 0.55f ? theme.background
+                                                                          : juce::Colours::white);
+    if (envAttackKnob)
+        envAttackKnob->setTheme(theme);
+    if (envHoldKnob)
+        envHoldKnob->setTheme(theme);
+    if (envDecayKnob)
+        envDecayKnob->setTheme(theme);
+    slotModeLadder.setTheme(theme);
+    if (presetBrowser != nullptr)
+        presetBrowser->setTheme(theme);
     for (auto &k : knobs)
         k->setTheme(t);
     repaint();
@@ -1167,6 +1739,16 @@ void MixerView::InsertRackPopup::rebuildKnobs()
 {
     knobs.clear();
     knobParams.clear();
+    if (envPageVisible)
+    {
+        envAttackKnob->setVisible(true);
+        envHoldKnob->setVisible(true);
+        envDecayKnob->setVisible(true);
+        slotModeLadder.setVisible(false);
+        resized();
+        repaint();
+        return;
+    }
     const auto state = processor.getSampler().getInsertState(busTarget, channel, selectedSlot);
 
     if (state.type == InsertType::eq)
@@ -1200,6 +1782,7 @@ void MixerView::InsertRackPopup::rebuildKnobs()
             addEqKnob(eqParamQ(band));
         }
         addEqKnob(eqParamOutputGain);
+        slotModeLadder.setVisible(false);
 
         resized();
         repaint();
@@ -1209,12 +1792,25 @@ void MixerView::InsertRackPopup::rebuildKnobs()
     const int count = insertParamCount(state.type);
     if (count <= 0)
     {
+        slotModeLadder.setVisible(false);
         resized();
         repaint();
         return;
     }
 
-    for (int i = 0; i < count; ++i)
+    if (state.type == InsertType::drive)
+    {
+        slotModeLadder.setSelected(static_cast<int>(std::lround(state.values[2])));
+        slotModeLadder.setVisible(true);
+    }
+    else
+    {
+        slotModeLadder.setVisible(false);
+    }
+
+    const int knobCount = state.type == InsertType::drive ? juce::jmin(2, count) : count;
+
+    for (int i = 0; i < knobCount; ++i)
     {
         const auto &info = insertParamInfo(state.type, i);
         auto knob = std::make_unique<Knob>(juce::String(info.name), info.minimum, info.maximum, info.defaultValue,
@@ -1625,6 +2221,214 @@ void MixerView::InsertRackPopup::moveEqNode(int band, juce::Point<float> pos, ju
     repaint();
 }
 
+bool MixerView::InsertRackPopup::isEnvAvailable() const
+{
+    return !busTarget && channel >= 0 && channel < processor.getSampler().numMicStrips();
+}
+
+MicStripParams MixerView::InsertRackPopup::getEnvParams() const
+{
+    if (!isEnvAvailable())
+        return {};
+    return processor.getSampler().getMicStripParams(channel);
+}
+
+void MixerView::InsertRackPopup::setEnvParams(const MicStripParams &params)
+{
+    if (isEnvAvailable())
+        processor.getSampler().setMicStripParams(channel, params);
+}
+
+void MixerView::InsertRackPopup::syncEnvKnobs()
+{
+    const auto params = getEnvParams();
+    envAttackKnob->setValue(params.envAttackMs);
+    envHoldKnob->setValue(params.envHoldMs);
+    envDecayKnob->setValue(params.envDecayMs);
+}
+
+void MixerView::InsertRackPopup::setEnvPageVisible(bool visible)
+{
+    visible = visible && isEnvAvailable();
+    if (envPageVisible == visible)
+        return;
+
+    envPageVisible = visible;
+    if (presetBrowser != nullptr && envPageVisible)
+        presetBrowser->close();
+
+    if (envPageButton.getToggleState() != envPageVisible)
+        envPageButton.setToggleState(envPageVisible, juce::dontSendNotification);
+
+    if (envPageVisible)
+    {
+        syncEnvKnobs();
+        for (auto &knob : knobs)
+            knob->setVisible(false);
+        slotModeLadder.setVisible(false);
+        envAttackKnob->setVisible(true);
+        envHoldKnob->setVisible(true);
+        envDecayKnob->setVisible(true);
+        envPageButton.setColour(juce::TextButton::buttonColourId, theme.accent);
+        envPageButton.setColour(juce::TextButton::textColourOffId,
+                                theme.accent.getPerceivedBrightness() > 0.55f ? theme.background
+                                                                              : juce::Colours::white);
+    }
+    else
+    {
+        envAttackKnob->setVisible(false);
+        envHoldKnob->setVisible(false);
+        envDecayKnob->setVisible(false);
+        envPageButton.setColour(juce::TextButton::buttonColourId, theme.panel);
+        envPageButton.setColour(juce::TextButton::textColourOffId, theme.ink);
+        rebuildKnobs();
+    }
+
+    resized();
+    repaint();
+}
+
+void MixerView::InsertRackPopup::drawEnvelopePage(juce::Graphics &g)
+{
+    const auto params = getEnvParams();
+    const float attackMs = juce::jlimit(0.0f, 500.0f, params.envAttackMs);
+    const float holdMs = juce::jlimit(0.0f, 1000.0f, params.envHoldMs);
+    const float decayMs = juce::jlimit(0.0f, 4000.0f, params.envDecayMs);
+
+    // Graph card
+    g.setColour(theme.trough);
+    g.fillRoundedRectangle(graphBounds, 6.0f);
+    g.setColour(theme.panelEdge);
+    g.drawRoundedRectangle(graphBounds, 6.0f, 1.0f);
+
+    auto plot = graphBounds.reduced(16.0f, 18.0f);
+    g.setColour(theme.inkSoft);
+    g.setFont(uiFont(10.0f).boldened());
+    g.drawText("AMP ENVELOPE SHAPE", plot.removeFromTop(16.0f), juce::Justification::left, false);
+
+    // Grid
+    g.setColour(theme.panelEdge.withAlpha(0.45f));
+    for (int i = 0; i <= 4; ++i)
+    {
+        const float y = plot.getY() + plot.getHeight() * static_cast<float>(i) / 4.0f;
+        g.drawHorizontalLine(static_cast<int>(y), plot.getX(), plot.getRight());
+    }
+    for (int i = 1; i < 8; ++i)
+    {
+        const float x = plot.getX() + plot.getWidth() * static_cast<float>(i) / 8.0f;
+        g.drawVerticalLine(static_cast<int>(x), plot.getY(), plot.getBottom());
+    }
+
+    const bool bypass = attackMs <= 0.01f && holdMs <= 0.01f && decayMs <= 0.01f;
+    if (bypass)
+    {
+        const float y = plot.getY() + 2.0f;
+        g.setColour(theme.accent);
+        g.drawLine(plot.getX(), y, plot.getRight(), y, 2.2f);
+        g.setColour(theme.inkSoft);
+        g.setFont(uiFont(10.0f));
+        g.drawText("OFF - full level / no shaping", plot.reduced(8.0f, 6.0f),
+                   juce::Justification::centred, false);
+    }
+    else
+    {
+        const bool decaying = decayMs > 0.01f;
+        const float span = decaying ? std::max(attackMs + holdMs + decayMs, 1.0f)
+                                    : std::max((attackMs + holdMs) * 1.35f, 1.0f);
+        auto xAt = [&](float ms)
+        {
+            return plot.getX() + juce::jlimit(0.0f, 1.0f, ms / span) * plot.getWidth();
+        };
+        const float top = plot.getY() + 2.0f;
+        const float bottom = plot.getBottom() - 2.0f;
+
+        // Phase bands
+        if (attackMs > 0.01f)
+        {
+            g.setColour(juce::Colour(0xff52d273).withAlpha(0.12f));
+            g.fillRect(juce::Rectangle<float>(xAt(0.0f), top, xAt(attackMs) - xAt(0.0f), bottom - top));
+        }
+        if (holdMs > 0.01f)
+        {
+            g.setColour(juce::Colour(0xfff1c40f).withAlpha(0.10f));
+            g.fillRect(juce::Rectangle<float>(xAt(attackMs), top, xAt(attackMs + holdMs) - xAt(attackMs),
+                                               bottom - top));
+        }
+        if (decaying)
+        {
+            g.setColour(juce::Colour(0xffe67e22).withAlpha(0.10f));
+            g.fillRect(juce::Rectangle<float>(xAt(attackMs + holdMs), top,
+                                               xAt(span) - xAt(attackMs + holdMs), bottom - top));
+        }
+
+        juce::Path curve;
+        if (attackMs > 0.01f)
+        {
+            curve.startNewSubPath(xAt(0.0f), bottom);
+            curve.lineTo(xAt(attackMs), top);
+        }
+        else
+        {
+            curve.startNewSubPath(xAt(0.0f), top);
+        }
+        if (holdMs > 0.01f)
+            curve.lineTo(xAt(attackMs + holdMs), top);
+        if (decaying)
+            curve.lineTo(xAt(span), bottom);
+        else
+            curve.lineTo(plot.getRight(), top);
+
+        juce::Path fill = curve;
+        fill.lineTo(plot.getRight(), bottom);
+        fill.lineTo(plot.getX(), bottom);
+        fill.closeSubPath();
+        g.setColour(theme.accent.withAlpha(0.18f));
+        g.fillPath(fill);
+        g.setColour(theme.accent);
+        g.strokePath(curve, juce::PathStrokeType(2.4f));
+
+        auto marker = [&](float ms, const juce::String &label, juce::Colour colour)
+        {
+            const float x = xAt(ms);
+            g.setColour(colour.withAlpha(0.8f));
+            g.drawVerticalLine(static_cast<int>(x), plot.getY(), plot.getBottom());
+            g.setFont(uiFont(8.0f).boldened());
+            g.drawText(label, juce::Rectangle<float>(x - 45.0f, plot.getBottom() - 16.0f, 90.0f, 14.0f),
+                       juce::Justification::centred, false);
+        };
+        if (attackMs > 0.01f)
+            marker(attackMs, "ATT", juce::Colour(0xff52d273));
+        if (holdMs > 0.01f)
+            marker(attackMs + holdMs, "HOLD", juce::Colour(0xfff1c40f));
+        if (decaying)
+            marker(span, "END", juce::Colour(0xffe67e22));
+    }
+
+    g.setColour(theme.inkSoft);
+    g.setFont(uiFont(8.5f));
+    g.drawText("0 ms", plot.getX(), plot.getBottom() + 2.0f, 40.0f, 12.0f, juce::Justification::left, false);
+    const int displayMs = juce::roundToInt(
+        bypass ? 1.0f : (decayMs > 0.01f ? attackMs + holdMs + decayMs : std::max(attackMs + holdMs, 1.0f)));
+    g.drawText(juce::String(displayMs) + " ms", plot.getRight() - 60.0f, plot.getBottom() + 2.0f, 60.0f,
+               12.0f, juce::Justification::right, false);
+
+    // Right side heading and explanation
+    const float areaX = graphBounds.getRight() + 18.0f;
+    const float areaW = std::max(120.0f, static_cast<float>(getWidth()) - areaX - 18.0f);
+    g.setColour(theme.ink);
+    g.setFont(displayFont(11.5f));
+    g.drawText("PER-HIT ENVELOPE", static_cast<int>(areaX), 156, static_cast<int>(areaW), 18,
+               juce::Justification::left, false);
+    g.setColour(theme.inkSoft);
+    g.setFont(uiFont(9.5f));
+    g.drawFittedText("ATTACK softens the transient, HOLD delays the decay, and DECAY fades the tail to silence.",
+                     static_cast<int>(areaX), 174, static_cast<int>(areaW), 30,
+                     juce::Justification::topLeft, 2, 0.85f);
+    g.drawFittedText("0 = off. Changes apply to every new hit on this channel.",
+                     static_cast<int>(areaX), 310, static_cast<int>(areaW), 24,
+                     juce::Justification::topLeft, 2, 0.85f);
+}
+
 void MixerView::InsertRackPopup::paint(juce::Graphics &g)
 {
     auto b = getLocalBounds().toFloat().reduced(1.0f);
@@ -1638,8 +2442,18 @@ void MixerView::InsertRackPopup::paint(juce::Graphics &g)
     const auto title = busTarget ? (channel == 5 ? juce::String("Mix Bus")
                                                  : processor.getSampler().factoryBusTitle(channel))
                                  : processor.getSampler().micStripTitle(channel);
-    g.drawText("INSERTS  |  " + title.toUpperCase(), 18, 10, getWidth() - 120, 26,
-               juce::Justification::left, false);
+    g.drawText((envPageVisible ? "ENVELOPE  |  " : "INSERTS  |  ") + title.toUpperCase(), 18, 10,
+               getWidth() - (isEnvAvailable() ? 220 : 120), 26, juce::Justification::left, false);
+
+    if (envPageVisible)
+    {
+        drawEnvelopePage(g);
+        g.setColour(theme.inkSoft.withAlpha(0.65f));
+        g.setFont(uiFont(10.5f));
+        g.drawText("ENV returns to the insert rack; drag the knobs to shape the amp envelope.", 18,
+                   getHeight() - 24, getWidth() - 36, 18, juce::Justification::left, false);
+        return;
+    }
 
     for (int i = 0; i < InsertChain::slotCount; ++i)
         drawSlot(g, i, slotBounds[static_cast<size_t>(i)]);
@@ -1662,6 +2476,17 @@ void MixerView::InsertRackPopup::paint(juce::Graphics &g)
         g.drawText("Choose an insert for the selected slot.", 20, 160, getWidth() - 40, 24,
                    juce::Justification::centred, false);
     }
+    else if (state.type == InsertType::drive)
+    {
+        g.setColour(theme.inkSoft);
+        g.setFont(displayFont(10.0f));
+        g.drawText("DRIVE MODE", 0, 302, getWidth(), 16, juce::Justification::centred, false);
+    }
+
+    g.setColour(theme.inkSoft.withAlpha(0.65f));
+    g.setFont(uiFont(10.5f));
+    g.drawText("Right-click a slot: copy / paste / built-in presets / browse preset folder", 18, getHeight() - 24,
+               getWidth() - 36, 18, juce::Justification::left, false);
 
     if (dragging && dragFrom >= 0 && dragTo >= 0 && dragTo != dragFrom)
     {
@@ -1674,8 +2499,33 @@ void MixerView::InsertRackPopup::paint(juce::Graphics &g)
 
 void MixerView::InsertRackPopup::resized()
 {
+    if (presetBrowser != nullptr && presetBrowser->isVisible())
+        presetBrowser->setBounds(30, 20, juce::jmax(300, getWidth() - 60), juce::jmax(220, getHeight() - 40));
     auto b = getLocalBounds().toFloat();
-    closeBtn.setBounds(static_cast<int>(b.getRight() - 84.0f), 10, 68, 24);
+    const int closeX = static_cast<int>(b.getRight() - 84.0f);
+    closeBtn.setBounds(closeX, 10, 68, 24);
+    envPageButton.setBounds(closeX - 66, 10, 58, 24);
+
+    const float margin = 16.0f;
+    const float graphW = juce::jmin(400.0f, b.getWidth() * 0.47f);
+    graphBounds = {margin, 150.0f, graphW, 190.0f};
+    const float envAreaX = graphBounds.getRight() + 18.0f;
+    const float envAreaW = juce::jmax(120.0f, b.getWidth() - envAreaX - 14.0f);
+    {
+        const float kw = 104.0f;
+        const float kh = 96.0f;
+        const float gapK = 14.0f;
+        const float totalW = 3.0f * kw + 2.0f * gapK;
+        const float startX = envAreaX + juce::jmax(0.0f, (envAreaW - totalW) * 0.5f);
+        envAttackKnob->setBounds(static_cast<int>(startX), 206, static_cast<int>(kw), static_cast<int>(kh));
+        envHoldKnob->setBounds(static_cast<int>(startX + kw + gapK), 206, static_cast<int>(kw),
+                               static_cast<int>(kh));
+        envDecayKnob->setBounds(static_cast<int>(startX + 2.0f * (kw + gapK)), 206, static_cast<int>(kw),
+                                static_cast<int>(kh));
+    }
+
+    if (envPageVisible)
+        return;
 
     const float gap = 8.0f;
     const float slotW = (b.getWidth() - 32.0f - gap * 3.0f) / 4.0f;
@@ -1688,10 +2538,6 @@ void MixerView::InsertRackPopup::resized()
     }
 
     const auto state = processor.getSampler().getInsertState(busTarget, channel, selectedSlot);
-    const float margin = 16.0f;
-    const float graphW = juce::jmin(400.0f, b.getWidth() * 0.47f);
-    graphBounds = {margin, 150.0f, graphW, 190.0f};
-
     const float areaX = graphBounds.getRight() + 14.0f;
     const float areaW = juce::jmax(120.0f, b.getWidth() - areaX - 14.0f);
 
@@ -1718,6 +2564,8 @@ void MixerView::InsertRackPopup::resized()
     }
     else if (!knobs.empty())
     {
+        if (state.type == InsertType::drive)
+            slotModeLadder.setBounds((getWidth() - 240) / 2, 320, 240, 32);
         const bool hasGraph = state.type == InsertType::compressor || state.type == InsertType::clipper;
         const int count = static_cast<int>(knobs.size());
 
@@ -1754,6 +2602,21 @@ void MixerView::InsertRackPopup::resized()
 
 void MixerView::InsertRackPopup::mouseDown(const juce::MouseEvent &e)
 {
+    if (envPageVisible)
+        return;
+
+    if (e.mods.isPopupMenu())
+    {
+        const int slot = slotAt(e.position);
+        if (slot >= 0)
+        {
+            selectedSlot = slot;
+            rebuildKnobs();
+            showSlotMenu(slot);
+            return;
+        }
+    }
+
     const auto selected = processor.getSampler().getInsertState(busTarget, channel, selectedSlot);
 
     if (selected.type == InsertType::eq)
@@ -2209,6 +3072,9 @@ MixerView::ChannelFXPopup::ChannelFXPopup(MixerView &o, PluginProcessor &proc) :
     satDriveKnob = std::make_unique<Knob>("SAT DRIVE", 0.0f, 1.0f, 0.0f, "");
     transAttackKnob = std::make_unique<Knob>("ATTACK", -1.0f, 1.0f, 0.0f, "");
     transSustainKnob = std::make_unique<Knob>("SUSTAIN", -1.0f, 1.0f, 0.0f, "");
+    envAttackKnob = std::make_unique<Knob>("ENV ATT", 0.0f, 500.0f, 0.0f, "ms");
+    envHoldKnob = std::make_unique<Knob>("ENV HOLD", 0.0f, 1000.0f, 0.0f, "ms");
+    envDecayKnob = std::make_unique<Knob>("ENV DEC", 0.0f, 4000.0f, 0.0f, "ms");
 
     auto bindKnob = [this](Knob &k, auto setter)
     {
@@ -2240,6 +3106,9 @@ MixerView::ChannelFXPopup::ChannelFXPopup(MixerView &o, PluginProcessor &proc) :
     bindKnob(*satDriveKnob, [](auto &p, float v) { p.saturationDrive = v; });
     bindKnob(*transAttackKnob, [](auto &p, float v) { p.transientAttack = v; });
     bindKnob(*transSustainKnob, [](auto &p, float v) { p.transientSustain = v; });
+    bindKnob(*envAttackKnob, [](auto &p, float v) { p.envAttackMs = v; });
+    bindKnob(*envHoldKnob, [](auto &p, float v) { p.envHoldMs = v; });
+    bindKnob(*envDecayKnob, [](auto &p, float v) { p.envDecayMs = v; });
 
     addAndMakeVisible(*eqLowGainKnob);
     addAndMakeVisible(*eqMidGainKnob);
@@ -2258,6 +3127,9 @@ MixerView::ChannelFXPopup::ChannelFXPopup(MixerView &o, PluginProcessor &proc) :
     addAndMakeVisible(*satDriveKnob);
     addAndMakeVisible(*transAttackKnob);
     addAndMakeVisible(*transSustainKnob);
+    addAndMakeVisible(*envAttackKnob);
+    addAndMakeVisible(*envHoldKnob);
+    addAndMakeVisible(*envDecayKnob);
 
     setVisible(false);
     setTheme(owner.theme);
@@ -2290,6 +3162,9 @@ void MixerView::ChannelFXPopup::openForChannel(int chIdx)
     satDriveKnob->setValue(p.saturationDrive);
     transAttackKnob->setValue(p.transientAttack);
     transSustainKnob->setValue(p.transientSustain);
+    envAttackKnob->setValue(p.envAttackMs);
+    envHoldKnob->setValue(p.envHoldMs);
+    envDecayKnob->setValue(p.envDecayMs);
 
     setVisible(true);
     toFront(true);
@@ -2331,6 +3206,11 @@ void MixerView::ChannelFXPopup::resized()
     // Section 4: Filters
     hpfKnob->setBounds(124, 266, 60, 60);
     lpfKnob->setBounds(204, 266, 60, 60);
+
+    // Section 5: Per-mic envelope
+    envAttackKnob->setBounds(124, 330, 60, 60);
+    envHoldKnob->setBounds(204, 330, 60, 60);
+    envDecayKnob->setBounds(284, 330, 60, 60);
 }
 
 void MixerView::ChannelFXPopup::setTheme(const Theme &t)
@@ -2367,6 +3247,12 @@ void MixerView::ChannelFXPopup::setTheme(const Theme &t)
         transAttackKnob->setTheme(t);
     if (transSustainKnob)
         transSustainKnob->setTheme(t);
+    if (envAttackKnob)
+        envAttackKnob->setTheme(t);
+    if (envHoldKnob)
+        envHoldKnob->setTheme(t);
+    if (envDecayKnob)
+        envDecayKnob->setTheme(t);
     repaint();
 }
 
@@ -2404,6 +3290,7 @@ void MixerView::ChannelFXPopup::paint(juce::Graphics &g)
     g.drawHorizontalLine(112, 20.0f, getWidth() - 20.0f);
     g.drawHorizontalLine(186, 20.0f, getWidth() - 20.0f);
     g.drawHorizontalLine(258, 20.0f, getWidth() - 20.0f);
+    g.drawHorizontalLine(312, 20.0f, getWidth() - 20.0f);
 
     // Section labels
     g.setColour(theme.ink);
@@ -2412,6 +3299,7 @@ void MixerView::ChannelFXPopup::paint(juce::Graphics &g)
     g.drawText("VCA COMP", 24, 152, 90, 20, juce::Justification::left, false);
     g.drawText("TAPE & TRANSIENT", 24, 214, 96, 20, juce::Justification::left, false);
     g.drawText("FILTERS", 24, 286, 90, 20, juce::Justification::left, false);
+    g.drawText("MIC ENVELOPE", 24, 332, 100, 20, juce::Justification::left, false);
 }
 
 void MixerView::ChannelFXPopup::mouseDown(const juce::MouseEvent &e)
@@ -2484,6 +3372,15 @@ MixerView::MasterFXPopup::MasterFXPopup(MixerView &o, PluginProcessor &proc) : o
     revSizeKnob = std::make_unique<Knob>("ROOM SIZE", 0.0f, 1.0f, 0.45f, "");
     revDampKnob = std::make_unique<Knob>("DAMPING", 0.0f, 1.0f, 0.40f, "");
     revWidthKnob = std::make_unique<Knob>("WIDTH", 0.0f, 1.0f, 0.85f, "");
+    revPreKnob = std::make_unique<Knob>("PRE-DLY", 0.0f, 100.0f, 0.0f, "ms");
+    revModeLadder.setLabels("ROOM", "HALL", "PLATE");
+    revModeLadder.onChanged = [this](int mode)
+    {
+        auto params = processor.getSampler().getMasterStripParams();
+        params.reverbMode = juce::jlimit(0, 2, mode);
+        processor.getSampler().setMasterStripParams(params);
+    };
+    addAndMakeVisible(revModeLadder);
 
     revReturnKnob->onValueChanged = [this](float v)
     {
@@ -2509,6 +3406,12 @@ MixerView::MasterFXPopup::MasterFXPopup(MixerView &o, PluginProcessor &proc) : o
         params.reverbWidth = v;
         processor.getSampler().setMasterStripParams(params);
     };
+    revPreKnob->onValueChanged = [this](float v)
+    {
+        auto params = processor.getSampler().getMasterStripParams();
+        params.reverbPreDelayMs = v;
+        processor.getSampler().setMasterStripParams(params);
+    };
 
     addAndMakeVisible(*busLowKnob);
     addAndMakeVisible(*busMidKnob);
@@ -2526,6 +3429,7 @@ MixerView::MasterFXPopup::MasterFXPopup(MixerView &o, PluginProcessor &proc) : o
     addAndMakeVisible(*revSizeKnob);
     addAndMakeVisible(*revDampKnob);
     addAndMakeVisible(*revWidthKnob);
+    addAndMakeVisible(*revPreKnob);
 
     setVisible(false);
     setTheme(owner.theme);
@@ -2551,6 +3455,8 @@ void MixerView::MasterFXPopup::open()
     revSizeKnob->setValue(p.reverbSize);
     revDampKnob->setValue(p.reverbDamp);
     revWidthKnob->setValue(p.reverbWidth);
+    revPreKnob->setValue(p.reverbPreDelayMs);
+    revModeLadder.setSelected(p.reverbMode);
 
     setVisible(true);
     toFront(true);
@@ -2587,6 +3493,8 @@ void MixerView::MasterFXPopup::resized()
     revSizeKnob->setBounds(164, 272, 60, 60);
     revDampKnob->setBounds(234, 272, 60, 60);
     revWidthKnob->setBounds(304, 272, 60, 60);
+    revPreKnob->setBounds(374, 272, 60, 60);
+    revModeLadder.setBounds(444, 284, 150, 28);
 }
 
 void MixerView::MasterFXPopup::setTheme(const Theme &t)
@@ -2625,6 +3533,9 @@ void MixerView::MasterFXPopup::setTheme(const Theme &t)
         revDampKnob->setTheme(t);
     if (revWidthKnob)
         revWidthKnob->setTheme(t);
+    if (revPreKnob)
+        revPreKnob->setTheme(t);
+    revModeLadder.setTheme(theme);
     repaint();
 }
 
@@ -4061,11 +4972,9 @@ void MixerView::focusChannel(int channelIndex)
 
 void MixerView::openChannelFX(int channelIndex)
 {
-    if (insertRackPopup != nullptr)
-    {
-        closePopups();
-        insertRackPopup->open(false, channelIndex);
-    }
+    // Factory channels use the insert rack (including its ENV page) instead of
+    // the old Channel FX popup.
+    openInsertRack(false, channelIndex, 0);
 }
 
 void MixerView::openMasterFX()
@@ -4377,7 +5286,7 @@ void MixerView::resized()
                            static_cast<int>(stripH));
 
     if (channelFXPopup != nullptr)
-        channelFXPopup->setBounds(50, 40, std::min(480, getWidth() - 100), 340);
+        channelFXPopup->setBounds(50, 40, std::min(480, getWidth() - 100), 410);
 
     if (insertRackPopup != nullptr)
     {

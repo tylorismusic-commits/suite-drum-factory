@@ -52,11 +52,14 @@ const std::array<InsertParamInfo, maxInsertParams> &paramArrayFor(InsertType typ
         {"ATTACK", 0.5f, 50.0f, 15.0f, "ms"},
         {"RELEASE", 20.0f, 500.0f, 100.0f, "ms"},
         {"MAKEUP", 0.0f, 24.0f, 0.0f, "dB"},
+        {"MIX", 0.0f, 1.0f, 1.0f, ""},
+        {"KNEE", 0.0f, 12.0f, 6.0f, "dB"},
     }};
 
     static const std::array<InsertParamInfo, maxInsertParams> drive {{
         {"DRIVE", 0.0f, 1.0f, 0.25f, ""},
         {"OUTPUT", -12.0f, 12.0f, 0.0f, "dB"},
+        {"MODE", 0.0f, 2.0f, 1.0f, ""},
     }};
 
     static const std::array<InsertParamInfo, maxInsertParams> transient {{
@@ -93,8 +96,8 @@ int paramCountFor(InsertType type) noexcept
     switch (type)
     {
         case InsertType::eq: return eqParamSlope(eqBandCount - 1) + 1;
-        case InsertType::compressor: return 5;
-        case InsertType::drive: return 2;
+        case InsertType::compressor: return 7;
+        case InsertType::drive: return 3;
         case InsertType::transient: return 2;
         case InsertType::limiter: return 2;
         case InsertType::clipper: return 2;
@@ -199,6 +202,10 @@ void InsertSlot::prepare(double sampleRate, int maxBlockSize)
     eq.prepare(sampleRate, maxBlockSize);
     limiter.prepare(sampleRate, maxBlockSize);
     clipper.prepare(sampleRate, maxBlockSize);
+    this->sampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    compEnv = 1.0f;
+    driveLpL = 0.0f;
+    driveLpR = 0.0f;
     prepared = true;
 }
 
@@ -207,6 +214,9 @@ void InsertSlot::reset()
     fx.reset();
     eq.reset();
     limiter.reset();
+    compEnv = 1.0f;
+    driveLpL = 0.0f;
+    driveLpR = 0.0f;
 }
 
 InsertSlotState InsertSlot::state() const noexcept
@@ -244,6 +254,9 @@ void InsertSlot::setType(InsertType newType)
     fx.reset();
     eq.reset();
     limiter.reset();
+    compEnv = 1.0f;
+    driveLpL = 0.0f;
+    driveLpR = 0.0f;
 }
 
 void InsertSlot::process(float *left, float *right, int numSamples)
@@ -264,49 +277,81 @@ void InsertSlot::process(float *left, float *right, int numSamples)
         }
         case InsertType::compressor:
         {
-            MicStripParams p;
-            p.eqEnabled = false;
-            p.compEnabled = true;
-            p.compThresholdDb = values[0];
-            p.compRatio = values[1];
-            p.compAttackMs = values[2];
-            p.compReleaseMs = values[3];
-            p.compMakeupDb = values[4];
-            p.saturationDrive = 0.0f;
-            p.transientAttack = 0.0f;
-            p.transientSustain = 0.0f;
-
-            float inPeak = 0.0f;
+            const float threshold = values[0];
+            const float ratio = std::max(1.0f, values[1]);
+            const float attackMs = std::max(0.05f, values[2]);
+            const float releaseMs = std::max(1.0f, values[3]);
+            const float makeup = dbToGain(values[4]);
+            const float mix = std::clamp(values[5], 0.0f, 1.0f);
+            const float knee = std::max(0.0f, values[6]);
+            const float attackCoeff = std::exp(-1.0f / (static_cast<float>(sampleRate) * attackMs * 0.001f));
+            const float releaseCoeff = std::exp(-1.0f / (static_cast<float>(sampleRate) * releaseMs * 0.001f));
+            float maxGr = 0.0f;
             for (int i = 0; i < numSamples; ++i)
-                inPeak = std::max(inPeak, std::max(std::abs(left[i]), std::abs(right[i])));
-
-            fx.process(left, right, numSamples, p, nullptr, nullptr);
-
-            float outPeak = 0.0f;
-            for (int i = 0; i < numSamples; ++i)
-                outPeak = std::max(outPeak, std::max(std::abs(left[i]), std::abs(right[i])));
-
-            // outPeak includes the make-up gain, so add it back to report the
-            // gain reduction the compressor actually applied.
-            if (inPeak > 1.0e-5f && outPeak > 1.0e-9f)
-                gainReductionDb = std::clamp(20.0f * std::log10(inPeak / outPeak) + values[4],
-                                             0.0f, 30.0f);
-            else
-                gainReductionDb = 0.0f;
+            {
+                const float dryL = left[i];
+                const float dryR = right[i];
+                const float peak = std::max(std::abs(dryL), std::abs(dryR));
+                const float levelDb = 20.0f * std::log10(std::max(peak, 1.0e-6f));
+                const float over = levelDb - threshold;
+                float grDb = 0.0f;
+                if (knee > 0.01f)
+                {
+                    const float halfKnee = knee * 0.5f;
+                    if (over > halfKnee)
+                        grDb = -(over - over / ratio);
+                    else if (over > -halfKnee)
+                    {
+                        const float x = over + halfKnee;
+                        grDb = -(1.0f - 1.0f / ratio) * (x * x) / (2.0f * knee);
+                    }
+                }
+                else if (over > 0.0f)
+                    grDb = -(over - over / ratio);
+                const float targetEnv = dbToGain(-grDb);
+                const float coeff = targetEnv < compEnv ? attackCoeff : releaseCoeff;
+                compEnv = targetEnv + coeff * (compEnv - targetEnv);
+                maxGr = std::max(maxGr, -20.0f * std::log10(std::max(compEnv, 1.0e-6f)));
+                const float wetL = dryL * compEnv * makeup;
+                const float wetR = dryR * compEnv * makeup;
+                left[i] = dryL * (1.0f - mix) + wetL * mix;
+                right[i] = dryR * (1.0f - mix) + wetR * mix;
+            }
+            gainReductionDb = std::clamp(maxGr, 0.0f, 30.0f);
             break;
         }
         case InsertType::drive:
         {
-            MicStripParams p;
-            p.eqEnabled = false;
-            p.compEnabled = false;
-            p.saturationDrive = std::clamp(values[0], 0.0f, 1.0f);
-            p.transientAttack = 0.0f;
-            p.transientSustain = 0.0f;
-            fx.process(left, right, numSamples, p, nullptr, nullptr);
-            const float out = dbToGain(values[1]);
-            juce::FloatVectorOperations::multiply(left, out, numSamples);
-            juce::FloatVectorOperations::multiply(right, out, numSamples);
+            const float amount = std::clamp(values[0], 0.0f, 1.0f);
+            const float drive = 1.0f + 2.0f * amount;
+            const float out = dbToGain(values[1]) / (1.0f + 0.55f * amount);
+            const int mode = static_cast<int>(std::lround(values[2]));
+            for (int i = 0; i < numSamples; ++i)
+            {
+                float l = left[i] * drive;
+                float r = right[i] * drive;
+                if (mode == 0)
+                {
+                    l = std::clamp(l, -1.0f, 1.0f);
+                    r = std::clamp(r, -1.0f, 1.0f);
+                }
+                else if (mode == 2)
+                {
+                    const float bl = std::tanh(l + 0.04f) - std::tanh(0.04f);
+                    const float br = std::tanh(r + 0.04f) - std::tanh(0.04f);
+                    driveLpL += 0.35f * (bl - driveLpL);
+                    driveLpR += 0.35f * (br - driveLpR);
+                    l = driveLpL;
+                    r = driveLpR;
+                }
+                else
+                {
+                    l = std::tanh(l);
+                    r = std::tanh(r);
+                }
+                left[i] = l * out;
+                right[i] = r * out;
+            }
             break;
         }
         case InsertType::transient:

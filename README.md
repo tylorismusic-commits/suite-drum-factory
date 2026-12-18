@@ -6,7 +6,7 @@ swap the shell pieces (kick, snare, toms) from Crocell, DRS, Salamander or
 Monster. Cymbals default to Naked and can be replaced as one group by an
 installed expansion pack.
 
-**Current release: 0.1.8.** This repository is the Suite Drum Factory product
+**Current release: 0.1.9.** This repository is the Suite Drum Factory product
 fork, separate from Suite Drums Glorp.
 
 **User manual:** [Suite Drum Factory (PDF)](docs/Suite-Drum-Factory-Manual.pdf) · [Markdown source](docs/manual.md)
@@ -22,7 +22,7 @@ as drag-in `.suitefactory` packs; see [Expansion packs](docs/EXPANSIONS.md) and
 - **Factory Complete** — plugin + full five-kit factory pack:
   https://tylorhythm.gumroad.com/l/factorycomplete
 - **Free plugin, source and release notes**:
-  https://github.com/tylorismusic-commits/suite-drum-factory/releases/tag/v0.1.8
+  https://github.com/tylorismusic-commits/suite-drum-factory/releases/tag/v0.1.9
 
 ## What works
 
@@ -165,7 +165,7 @@ The full factory pack is about 15 GB. Installing it streams and writes all
 archives in one action and can take several minutes; keep the DAW open until
 the confirmation dialog appears.
 
-The plugin installs as **Suite Drum Factory** in `~/.vst3` and `~/.lv2`.
+The plugin installs as **Suite Drum Factory** in `~/.vst3` and `~/.lv2`. The standalone app installs to `~/.local/bin/Suite Drum Factory`.
 Release archives include an `install.sh` that does the same for a prebuilt
 bundle.
 

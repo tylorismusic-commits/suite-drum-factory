@@ -102,8 +102,19 @@ if(GLORP_BUILD_LV2 AND NOT GLORP_IS_WINDOWS)
 endif()
 
 if(GLORP_BUILD_STANDALONE AND TARGET GlorpDrums_Standalone)
-    install(TARGETS GlorpDrums_Standalone
-        RUNTIME DESTINATION "${GLORP_BIN_DEST}")
+    if(NOT GLORP_IS_WINDOWS AND NOT GLORP_INSTALL_PREFIX)
+        install(TARGETS GlorpDrums_Standalone
+            RUNTIME DESTINATION "$ENV{HOME}/.local/bin")
+        install(CODE "
+            file(REMOVE \"$ENV{HOME}/.local/bin/suite-drum-factory\")
+            execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
+                \"${GLORP_APP_NAME}\"
+                \"$ENV{HOME}/.local/bin/suite-drum-factory\")
+        ")
+    else()
+        install(TARGETS GlorpDrums_Standalone
+            RUNTIME DESTINATION "${GLORP_BIN_DEST}")
+    endif()
 endif()
 
 if(GLORP_BUILD_KIT_EDITOR)
@@ -112,15 +123,37 @@ if(GLORP_BUILD_KIT_EDITOR)
 endif()
 
 # Application Icons & Desktop Launchers
-install(FILES "assets/suite_drums_icon.png" "assets/suite_kit_studio_icon.png"
+install(FILES "assets/factory_app_icon.png" "assets/suite_kit_studio_icon.png"
     DESTINATION "${GLORP_DEST}/icons")
+
+if(GLORP_BUILD_STANDALONE AND TARGET GlorpDrums_Standalone AND NOT GLORP_IS_WINDOWS)
+    # Linux .desktop launcher for the standalone application.
+    install(CODE "
+        file(MAKE_DIRECTORY \"$ENV{HOME}/.local/share/icons/hicolor/512x512/apps\")
+        file(MAKE_DIRECTORY \"$ENV{HOME}/.local/share/applications\")
+        file(COPY_FILE \"\${CMAKE_CURRENT_SOURCE_DIR}/assets/factory_app_icon.png\"
+             \"$ENV{HOME}/.local/share/icons/hicolor/512x512/apps/suite-drum-factory.png\"
+             OVERWRITE)
+        file(WRITE \"$ENV{HOME}/.local/share/applications/suite-drum-factory.desktop\"
+\"[Desktop Entry]
+Name=${GLORP_APP_NAME}
+Comment=Factory Drum Sampler and Mixer
+Exec=$ENV{HOME}/.local/bin/suite-drum-factory
+Icon=suite-drum-factory
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;
+StartupWMClass=Suite Drum Factory
+\")
+    ")
+endif()
 
 if(GLORP_BUILD_KIT_EDITOR AND NOT GLORP_IS_WINDOWS)
     # Linux .desktop files for the optional kit editor.
     install(CODE "
         file(MAKE_DIRECTORY \"$ENV{HOME}/.local/share/icons/hicolor/256x256/apps\")
         file(MAKE_DIRECTORY \"$ENV{HOME}/.local/share/applications\")
-        file(COPY \"\${CMAKE_CURRENT_SOURCE_DIR}/assets/suite_drums_icon.png\"
+        file(COPY \"\${CMAKE_CURRENT_SOURCE_DIR}/assets/suite_kit_studio_icon.png\"
              DESTINATION \"$ENV{HOME}/.local/share/icons/hicolor/256x256/apps\")
         file(COPY \"\${CMAKE_CURRENT_SOURCE_DIR}/assets/suite_kit_studio_icon.png\"
              DESTINATION \"$ENV{HOME}/.local/share/icons/hicolor/256x256/apps\")

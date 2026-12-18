@@ -76,7 +76,7 @@ Drum Factory lets you choose each of those from a different source kit, then mix
 
 ## 1.3 What it is not
 
-- It is not a standalone application. It runs as a VST3 or LV2 instrument in your host.
+- It runs as a VST3 or LV2 instrument in your host, and also includes a standalone application.
 - It does not include the sample library in the plug-in download. Packs are separate.
 - It is not a per-microphone mixer in factory mode. It is a per-piece mixer. (If you load a plain `.glorpkit` outside the factory system, you get that kit's own microphone strips instead.)
 - It does not have an internal undo stack. Use the host's undo.

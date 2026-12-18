@@ -7,6 +7,44 @@
 namespace glorp
 {
 
+inline float readWindowedSincSample(const SampleCache::Handle &handle, int channel, double position) noexcept
+{
+    const int center = static_cast<int>(std::floor(position));
+    const double frac = position - static_cast<double>(center);
+    float sum = 0.0f;
+    float weightSum = 0.0f;
+    constexpr int radius = 4;
+    for (int k = -radius + 1; k <= radius; ++k)
+    {
+        const double x = static_cast<double>(k) - frac;
+        const double sinc = std::abs(x) < 1.0e-9 ? 1.0 : std::sin(3.14159265358979323846 * x) / (3.14159265358979323846 * x);
+        const double window = 0.5 + 0.5 * std::cos(3.14159265358979323846 * x / static_cast<double>(radius));
+        const double w = sinc * window;
+        sum += handle.readSample(static_cast<int64_t>(center + k), channel) * static_cast<float>(w);
+        weightSum += static_cast<float>(w);
+    }
+    return weightSum > 1.0e-6f ? sum / weightSum : 0.0f;
+}
+
+inline float micEnvelopeGain(const MicStripParams &mp, int64_t elapsedSamples, double sampleRate) noexcept
+{
+    if (mp.envAttackMs <= 0.01f && mp.envHoldMs <= 0.01f && mp.envDecayMs <= 0.01f)
+        return 1.0f;
+    const float ms = static_cast<float>(elapsedSamples) * 1000.0f / static_cast<float>(std::max(1.0, sampleRate));
+    if (ms < 0.0f)
+        return 1.0f;
+    float gain = 1.0f;
+    if (mp.envAttackMs > 0.01f)
+        gain *= std::clamp(ms / mp.envAttackMs, 0.0f, 1.0f);
+    if (mp.envDecayMs > 0.01f)
+    {
+        const float after = ms - std::max(0.0f, mp.envAttackMs) - std::max(0.0f, mp.envHoldMs);
+        if (after > 0.0f)
+            gain *= std::clamp(1.0f - after / mp.envDecayMs, 0.0f, 1.0f);
+    }
+    return gain;
+}
+
 namespace
 {
 constexpr double pi = 3.14159265358979323846;
@@ -289,6 +327,19 @@ bool Sampler::loadKit(DrumKit kit, juce::String &error)
     {
         error = "None of this kit's sample files could be read. Check the kit directory is still in place.";
         return false;
+    }
+
+    // Warm the mapped sample pages on the calling thread, outside the render
+    // lock. Factory calibration and the first loop hit then avoid disk page
+    // faults stalling the audio callback while the kit is swapped in.
+    {
+        std::vector<SampleCache::Handle> prefetchHandles;
+        for (const auto &inst : resolved)
+            for (const auto &hit : inst.hits)
+                for (const auto &channelRef : hit.channels)
+                    prefetchHandles.push_back(channelRef.handle);
+        if (!prefetchHandles.empty())
+            SampleCache::prefetch(prefetchHandles, 1.5);
     }
 
     std::vector<SampleCache::Handle> warmHandles;
@@ -795,22 +846,75 @@ void Sampler::calibrateFactoryPieces()
     const bool wasLoaded = kitLoaded.load();
     kitLoaded.store(true);
 
+    // Calibration must measure the dry piece through a neutral bus/master,
+    // otherwise a previously loaded mix preset (master EQ, limiter, bus drive)
+    // or multi-out routing changes the trim for the incoming kit. Save and
+    // restore all of that state.
+    const auto savedMasterParams = masterStripParams;
+    const auto savedOutputMode = outputModeValue.load(std::memory_order_relaxed);
+    std::array<InsertSlotState, InsertChain::slotCount> savedMasterInserts {};
+    for (int i = 0; i < InsertChain::slotCount; ++i)
+        savedMasterInserts[static_cast<size_t>(i)] = masterInserts.slot(i).state();
+
+    std::array<MicStripParams, factorySumCount> savedBusParams {};
+    std::array<std::array<InsertSlotState, InsertChain::slotCount>, factorySumCount> savedBusInserts {};
+    for (int b = 0; b < factorySumCount; ++b)
+    {
+        if (factoryBuses[static_cast<size_t>(b)] == nullptr)
+            continue;
+        auto &bus = *factoryBuses[static_cast<size_t>(b)];
+        savedBusParams[static_cast<size_t>(b)] = bus.params;
+        for (int i = 0; i < InsertChain::slotCount; ++i)
+            savedBusInserts[static_cast<size_t>(b)][static_cast<size_t>(i)] = bus.inserts.slot(i).state();
+    }
+
+    auto clearInserts = [](InsertChain &chain)
+    {
+        for (int i = 0; i < InsertChain::slotCount; ++i)
+            chain.slot(i).setType(InsertType::none);
+    };
+    auto restoreInserts = [](InsertChain &chain,
+                             const std::array<InsertSlotState, InsertChain::slotCount> &states)
+    {
+        for (int i = 0; i < InsertChain::slotCount; ++i)
+        {
+            auto &slot = chain.slot(i);
+            const auto &state = states[static_cast<size_t>(i)];
+            slot.setType(state.type);
+            slot.bypass = state.bypass;
+            slot.values = state.values;
+        }
+    };
+
+    masterStripParams = MasterStripParams {};
+    outputModeValue.store(0, std::memory_order_relaxed);
+    clearInserts(masterInserts);
+    for (auto &bus : factoryBuses)
+    {
+        if (bus == nullptr)
+            continue;
+        bus->params = MicStripParams {};
+        clearInserts(bus->inserts);
+    }
+
     std::vector<bool> oldMute(micChannels.size());
+    std::vector<bool> oldSolo(micChannels.size());
     for (size_t i = 0; i < micChannels.size(); ++i)
     {
         oldMute[i] = micChannels[i]->params.mute;
+        oldSolo[i] = micChannels[i]->params.solo;
         micChannels[i]->params.mute = false;
+        micChannels[i]->params.solo = false;
         micChannels[i]->autoGain = 1.0f;
         micChannels[i]->fx.reset();
+        micChannels[i]->inserts.reset();
     }
+    const bool savedAnySolo = anySolo.load();
+    anySolo.store(false);
     masterFX.reset();
 
-    bool roomBusWasMuted = false;
     if (factoryBuses[4] != nullptr)
-    {
-        roomBusWasMuted = factoryBuses[4]->params.mute;
         factoryBuses[4]->params.mute = true;
-    }
 
     auto measurePiece = [&](size_t piece) -> float
     {
@@ -821,8 +925,18 @@ void Sampler::calibrateFactoryPieces()
         allNotesOff();
         sampleClock = 0;
         masterFX.reset();
+        masterInserts.reset();
         for (auto &ch : micChannels)
+        {
             ch->fx.reset();
+            ch->inserts.reset();
+        }
+        for (auto &bus : factoryBuses)
+            if (bus != nullptr)
+            {
+                bus->fx.reset();
+                bus->inserts.reset();
+            }
 
         const auto &ref = refs[piece];
         if (ref.instrument < 0)
@@ -883,15 +997,29 @@ void Sampler::calibrateFactoryPieces()
     }
 
     for (size_t i = 0; i < micChannels.size(); ++i)
+    {
         micChannels[i]->params.mute = oldMute[i];
+        micChannels[i]->params.solo = oldSolo[i];
+    }
+    anySolo.store(savedAnySolo);
 
-    if (factoryBuses[4] != nullptr)
-        factoryBuses[4]->params.mute = roomBusWasMuted;
+    masterStripParams = savedMasterParams;
+    outputModeValue.store(savedOutputMode, std::memory_order_relaxed);
+    restoreInserts(masterInserts, savedMasterInserts);
+    for (int b = 0; b < factorySumCount; ++b)
+    {
+        if (factoryBuses[static_cast<size_t>(b)] == nullptr)
+            continue;
+        auto &bus = *factoryBuses[static_cast<size_t>(b)];
+        bus.params = savedBusParams[static_cast<size_t>(b)];
+        restoreInserts(bus.inserts, savedBusInserts[static_cast<size_t>(b)]);
+    }
 
     recomputeSoloFlags();
     allNotesOff();
     sampleClock = 0;
     masterFX.reset();
+    masterInserts.reset();
     kitLoaded.store(wasLoaded);
 }
 
@@ -1374,47 +1502,43 @@ void Sampler::applyFactoryMix(int flavour, const std::vector<MixPieceInfo> &piec
             setEq(false, i, 0, -1.0f, -1.0f, 2500.0f, -1.5f, 150.0f, 12000.0f);
             setComp(false, i, 1, -26.0f, 1.8f, 30.0f, 180.0f, 0.5f);
             if (tape)
-                setDrive(false, i, 2, 0.10f, 0.0f);
+                setDrive(false, i, 2, 0.04f, 0.0f);
         }
         else if (kick)
         {
             setEq(false, i, 0, 1.8f, -1.5f, 400.0f, 0.6f, 28.0f, 16000.0f);
             setComp(false, i, 1, -18.0f, 3.0f, 20.0f, 120.0f, 2.0f);
             if (tape)
-                setDrive(false, i, 2, 0.22f, 0.0f);
+                setDrive(false, i, 2, 0.04f, 0.0f);
             else if (punch)
                 setTransient(false, i, 2, 0.30f, -0.05f);
             else if (modern)
                 setTransient(false, i, 2, 0.20f, -0.12f);
-            else
-                setDrive(false, i, 2, 0.10f, 0.0f);
         }
         else if (bottom)
         {
             setEq(false, i, 0, -1.0f, -1.0f, 900.0f, -2.0f, 130.0f, 8000.0f);
             setComp(false, i, 1, -24.0f, 2.5f, 12.0f, 90.0f, 1.5f);
             if (tape)
-                setDrive(false, i, 2, 0.12f, 0.0f);
+                setDrive(false, i, 2, 0.02f, 0.0f);
         }
         else if (snare)
         {
             setEq(false, i, 0, 0.8f, -2.0f, 650.0f, 2.0f, 75.0f, 18000.0f);
             setComp(false, i, 1, -20.0f, 3.0f, 10.0f, 80.0f, 2.0f);
             if (tape)
-                setDrive(false, i, 2, 0.20f, 0.0f);
+                setDrive(false, i, 2, 0.04f, 0.0f);
             else if (punch)
                 setTransient(false, i, 2, 0.28f, -0.05f);
             else if (modern)
                 setTransient(false, i, 2, 0.22f, -0.12f);
-            else
-                setDrive(false, i, 2, 0.10f, 0.0f);
         }
         else if (tom)
         {
             setEq(false, i, 0, 1.0f, -1.5f, 500.0f, 1.0f, 60.0f, 16000.0f);
             setComp(false, i, 1, -22.0f, 2.5f, 18.0f, 120.0f, 1.5f);
             if (tape)
-                setDrive(false, i, 2, 0.18f, 0.0f);
+                setDrive(false, i, 2, 0.03f, 0.0f);
             else if (punch)
                 setTransient(false, i, 2, 0.25f, -0.05f);
             else if (modern)
@@ -1424,8 +1548,6 @@ void Sampler::applyFactoryMix(int flavour, const std::vector<MixPieceInfo> &piec
         {
             setEq(false, i, 0, -1.5f, -1.5f, 4000.0f, -2.0f, 300.0f, 18500.0f);
             setComp(false, i, 1, -26.0f, 1.8f, 25.0f, 150.0f, 0.5f);
-            if (tape)
-                setDrive(false, i, 2, 0.08f, 0.0f);
         }
         else
         {
@@ -1463,14 +1585,16 @@ void Sampler::applyFactoryMix(int flavour, const std::vector<MixPieceInfo> &piec
             setComp(true, b, 1, -24.0f, 1.8f, 30.0f, 200.0f, 0.5f);
         }
 
-        setDrive(true, b, 2, tape ? 0.28f : (punch ? 0.16f : 0.07f), 0.0f);
+        if (tape)
+            setDrive(true, b, 2, 0.05f, 0.0f);
         setLimiter(true, b, 3, -1.0f, 120.0f);
     }
 
     // Mix bus inserts.
     setEq(true, factoryMixBus, 0, 0.6f, -0.5f, 800.0f, 0.6f, 20.0f, 20000.0f);
     setComp(true, factoryMixBus, 1, -12.0f, 2.0f, 30.0f, 150.0f, 1.0f);
-    setDrive(true, factoryMixBus, 2, tape ? 0.12f : (modern ? 0.04f : 0.06f), 0.0f);
+    if (tape)
+        setDrive(true, factoryMixBus, 2, 0.03f, 0.0f);
     setLimiter(true, factoryMixBus, 3, -0.8f, 100.0f);
 }
 
@@ -1573,8 +1697,11 @@ void Sampler::setInstrumentParams(int index, const InstrumentParams &params)
     p.level = std::max(0.0f, params.level);
     p.pan = std::clamp(params.pan, -1.0f, 1.0f);
     p.pitch = newPitch;
-    p.spread = std::clamp(params.tuneSpread, 0.0f, 100.0f);
+    p.spread = std::clamp(params.tuneSpread, 0.0f, 0.6f);
     p.dynamics = std::clamp(params.dynamics, 0.0f, 1.0f);
+    p.velocityHumanize = std::clamp(params.velocityHumanize, 0.0f, 1.0f);
+    p.timingHumanizeMs = std::clamp(params.timingHumanizeMs, 0.0f, 30.0f);
+    p.retriggerMode = std::clamp(params.retriggerMode, 0, 2);
     p.attackMs = std::clamp(params.attackMs, 0.0f, 200.0f);
     p.attackAmount = std::clamp(params.attackAmount, -1.0f, 1.0f);
     p.damping = std::clamp(params.damping, 0.0f, 1.0f);
@@ -1614,6 +1741,9 @@ InstrumentParams Sampler::getInstrumentParams(int index) const
     out.pitchSemitones = p.pitch;
     out.tuneSpread = p.spread;
     out.dynamics = p.dynamics;
+    out.velocityHumanize = p.velocityHumanize;
+    out.timingHumanizeMs = p.timingHumanizeMs;
+    out.retriggerMode = p.retriggerMode;
     out.attackMs = p.attackMs;
     out.attackAmount = p.attackAmount;
     out.damping = p.damping;
@@ -1681,6 +1811,10 @@ void Sampler::resolveInstrumentChannels(const DrumKit &kit, const Instrument &in
         ResolvedHit hit;
         hit.name = instrument.samples[s].name;
         hit.power = instrument.samples[s].power;
+        hit.tuneSemitones = instrument.samples[s].tuneSemitones;
+        hit.variation = instrument.samples[s].variation;
+        hit.lowVelocity = std::clamp(instrument.samples[s].lowVelocity, 0.0f, 1.0f);
+        hit.highVelocity = std::clamp(instrument.samples[s].highVelocity, 0.0f, 1.0f);
 
         const auto channelCount = sources.size();
         // If the kit defines discrete mic channels, each source channel is routed
@@ -2442,6 +2576,38 @@ int Sampler::chooseHit(int instrumentIndex, float velocity)
     if (numHits == 1)
         return 0;
 
+    const float velForBounds = std::clamp(velocity, 0.0f, 1.0f);
+    bool hasVelocityBounds = false;
+    for (const auto &h : runtime.hits)
+    {
+        if (h.lowVelocity > 0.001f || h.highVelocity < 0.999f)
+        {
+            hasVelocityBounds = true;
+            break;
+        }
+    }
+    if (hasVelocityBounds)
+    {
+        int best = 0;
+        float bestDistance = std::numeric_limits<float>::max();
+        bool found = false;
+        for (int i = 0; i < numHits; ++i)
+        {
+            const auto &h = runtime.hits[static_cast<size_t>(i)];
+            if (velForBounds < h.lowVelocity || velForBounds > h.highVelocity)
+                continue;
+            const float distance = std::abs(h.power - runtime.hits[static_cast<size_t>(best)].power);
+            if (!found || distance < bestDistance)
+            {
+                found = true;
+                best = i;
+                bestDistance = distance;
+            }
+        }
+        if (found)
+            return best;
+    }
+
     const int tierCount = static_cast<int>(runtime.tierStart.size()) - 1;
     if (tierCount <= 0)
         return 0;
@@ -2534,6 +2700,38 @@ void Sampler::noteOn(int instrument, int note, float velocity, int64_t timeInSam
 
         if (isVariableHiHatHit)
         {
+            // Stop spammed hi-hat hits from piling up, but let the previous hit
+            // finish its attack/ring briefly before a smooth natural fade.
+            {
+                auto isHiHatVoice = [this](int index)
+                {
+                    if (index < 0)
+                        return false;
+                    if (index == hiHat.closed || index == hiHat.closedEdge || index == hiHat.semiOpen
+                        || index == hiHat.open || index == hiHat.openEdge || index == hiHat.open1
+                        || index == hiHat.open2 || index == hiHat.open3 || index == hiHat.open4
+                        || index == hiHat.pedal)
+                        return true;
+                    return std::find(hiHat.openArticulations.begin(), hiHat.openArticulations.end(), index)
+                           != hiHat.openArticulations.end();
+                };
+                const auto graceSamples =
+                    static_cast<int64_t>(std::llround(currentSampleRate * 0.025));
+                const auto fadeSamples =
+                    std::max<int64_t>(32, static_cast<int64_t>(std::llround(currentSampleRate * 0.160)));
+                for (auto &voicePtr : pool.voices)
+                {
+                    auto &v = *voicePtr;
+                    if (!v.active || !isHiHatVoice(v.instrument))
+                        continue;
+                    if (v.endsAt > 0 && v.chokeFadeSamples > 0)
+                        continue; // already has a fade scheduled; don't push it later
+                    v.chokeStartSample = timeInSamples + graceSamples;
+                    v.chokeFadeSamples = fadeSamples;
+                    v.endsAt = v.chokeStartSample + fadeSamples;
+                }
+            }
+
             struct CrossfadeScope
             {
                 int64_t &slot;
@@ -2549,60 +2747,79 @@ void Sampler::noteOn(int instrument, int note, float velocity, int64_t timeInSam
                 int inst;
                 float pos;
             };
-            std::vector<Stage> stages;
+            std::array<Stage, 10> stageData {};
+            int stageCount = 0;
+            auto addStage = [&](int inst, float pos)
+            {
+                if (inst >= 0 && stageCount < static_cast<int>(stageData.size()))
+                    stageData[static_cast<size_t>(stageCount++)] = {inst, pos};
+            };
 
             if (wantsEdge)
             {
                 if (hiHat.openEdge >= 0)
-                    stages.push_back({hiHat.openEdge, 0.0f});
+                    addStage(hiHat.openEdge, 0.0f);
                 else if (hiHat.open >= 0)
-                    stages.push_back({hiHat.open, 0.0f});
+                    addStage(hiHat.open, 0.0f);
 
                 if (hiHat.semiOpen >= 0)
-                    stages.push_back({hiHat.semiOpen, 0.5f});
+                    addStage(hiHat.semiOpen, 0.5f);
                 else if (hiHat.open2 >= 0)
-                    stages.push_back({hiHat.open2, 0.5f});
+                    addStage(hiHat.open2, 0.5f);
 
                 if (hiHat.closedEdge >= 0)
-                    stages.push_back({hiHat.closedEdge, 1.0f});
+                    addStage(hiHat.closedEdge, 1.0f);
                 else if (hiHat.closed >= 0)
-                    stages.push_back({hiHat.closed, 1.0f});
+                    addStage(hiHat.closed, 1.0f);
             }
             else
             {
                 if (hiHat.open >= 0)
-                    stages.push_back({hiHat.open, 0.0f});
+                    addStage(hiHat.open, 0.0f);
                 if (hiHat.open4 >= 0)
-                    stages.push_back({hiHat.open4, 0.20f});
+                    addStage(hiHat.open4, 0.20f);
                 if (hiHat.open3 >= 0)
-                    stages.push_back({hiHat.open3, 0.40f});
+                    addStage(hiHat.open3, 0.40f);
                 if (hiHat.open2 >= 0)
-                    stages.push_back({hiHat.open2, 0.60f});
+                    addStage(hiHat.open2, 0.60f);
                 if (hiHat.open1 >= 0)
-                    stages.push_back({hiHat.open1, 0.80f});
+                    addStage(hiHat.open1, 0.80f);
                 else if (hiHat.semiOpen >= 0)
-                    stages.push_back({hiHat.semiOpen, 0.75f});
+                    addStage(hiHat.semiOpen, 0.75f);
                 if (hiHat.closed >= 0)
-                    stages.push_back({hiHat.closed, 1.0f});
+                    addStage(hiHat.closed, 1.0f);
             }
 
-            if (stages.size() >= 2)
+            if (stageCount >= 2)
             {
-                std::sort(stages.begin(), stages.end(), [](const auto &a, const auto &b) { return a.pos < b.pos; });
+                // Small fixed-size insertion sort (avoids STL heap helpers in
+                // the realtime noteOn path and keeps the array bound obvious).
+                for (int i = 1; i < stageCount; ++i)
+                {
+                    const auto key = stageData[static_cast<size_t>(i)];
+                    int j = i - 1;
+                    while (j >= 0 && stageData[static_cast<size_t>(j)].pos > key.pos)
+                    {
+                        stageData[static_cast<size_t>(j + 1)] = stageData[static_cast<size_t>(j)];
+                        --j;
+                    }
+                    stageData[static_cast<size_t>(j + 1)] = key;
+                }
 
                 size_t idxA = 0;
-                for (size_t s = 0; s + 1 < stages.size(); ++s)
+                for (int s = 0; s + 1 < stageCount; ++s)
                 {
-                    if (pedal >= stages[s].pos && pedal <= stages[s + 1].pos)
+                    if (pedal >= stageData[static_cast<size_t>(s)].pos
+                        && pedal <= stageData[static_cast<size_t>(s + 1)].pos)
                     {
-                        idxA = s;
+                        idxA = static_cast<size_t>(s);
                         break;
                     }
-                    if (pedal > stages[s + 1].pos)
-                        idxA = s;
+                    if (pedal > stageData[static_cast<size_t>(s + 1)].pos)
+                        idxA = static_cast<size_t>(s);
                 }
-                const auto &stA = stages[idxA];
-                const auto &stB = stages[std::min(idxA + 1, stages.size() - 1)];
+                const auto &stA = stageData[idxA];
+                const auto &stB = stageData[std::min(idxA + 1, static_cast<size_t>(stageCount - 1))];
 
                 if (stA.inst == stB.inst)
                 {
@@ -2613,17 +2830,16 @@ void Sampler::noteOn(int instrument, int note, float velocity, int64_t timeInSam
                 const float span = stB.pos - stA.pos;
                 const float alpha = span > 0.001f ? std::clamp((pedal - stA.pos) / span, 0.0f, 1.0f) : 0.0f;
 
-                const float wA = std::cos(0.5f * static_cast<float>(pi) * alpha);
-                const float wB = std::sin(0.5f * static_cast<float>(pi) * alpha);
-
-                if (wB <= 0.08f)
-                {
+                // Cymbals need a smoother, continuous crossfade than short shell
+                // retriggers: use smoothstep equal-power weights without an
+                // abrupt near-end stage switch.
+                const float smooth = alpha * alpha * (3.0f - 2.0f * alpha);
+                const float wA = std::cos(0.5f * static_cast<float>(pi) * smooth);
+                const float wB = std::sin(0.5f * static_cast<float>(pi) * smooth);
+                if (wB <= 0.001f)
                     triggerVoice(stA.inst, note, velocity, timeInSamples);
-                }
-                else if (wA <= 0.08f)
-                {
+                else if (wA <= 0.001f)
                     triggerVoice(stB.inst, note, velocity, timeInSamples);
-                }
                 else
                 {
                     triggerVoice(stA.inst, note, velocity * wA, timeInSamples);
@@ -2712,18 +2928,52 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
             }
         }
     }
-    else if (isHiHatPedal)
+    else if (hiHatCrossfadeStart != timeInSamples)
     {
-        chokeOpenHiHats(20, timeInSamples);
+        if (isHiHatPedal)
+        {
+            chokeOpenHiHats(45, timeInSamples);
+        }
+        else if (isHiHatClosed)
+        {
+            // Striking a closed hat stops any ringing open hat. Only skip voices
+            // from the same clock while a CC4 open/closed crossfade is being built;
+            // a separate closed note at the same timestamp must still choke.
+            const int64_t skipStartedAt = (hiHatCrossfadeStart == timeInSamples) ? timeInSamples : -1;
+            chokeOpenHiHats(45, timeInSamples, skipStartedAt);
+        }
     }
-    else if (isHiHatClosed)
+
+    const auto &p = channelParams[static_cast<size_t>(instrument)];
+    if (p.muted)
+        return;
+
+    if (p.retriggerMode > 0)
     {
-        // Striking a closed hat stops any ringing open hat. Only skip voices
-        // from the same clock while a CC4 open/closed crossfade is being built;
-        // a separate closed note at the same timestamp must still choke.
-        const int64_t skipStartedAt = (timeInSamples == hiHatCrossfadeStart) ? timeInSamples : -1;
-        chokeOpenHiHats(20, timeInSamples, skipStartedAt);
+        const auto cymbalName = runtime.name.toLowerCase();
+        const bool isCymbalLike = isHat || isChoke || cymbalName.contains("hat") || cymbalName.contains("crash")
+                                  || cymbalName.contains("ride")
+                                  || cymbalName.contains("china") || cymbalName.contains("splash")
+                                  || cymbalName.contains("cymbal") || cymbalName.contains("hihat")
+                                  || cymbalName.contains("hi-hat")
+                                  || runtime.group.containsIgnoreCase("cymbal")
+                                  || runtime.group.containsIgnoreCase("hihat");
+        if (isCymbalLike)
+        {
+            // Cymbals should ring through the attack of the next hit briefly
+            // before fading; shells keep the tight retrigger crossfade.
+            const int64_t graceMs = p.retriggerMode == 1 ? 25 : 8;
+            const int64_t fadeMs = p.retriggerMode == 1 ? 180 : 80;
+            chokeInstrument(instrument, fadeMs, timeInSamples, -1, graceMs);
+        }
+        else
+        {
+            chokeInstrument(instrument, p.retriggerMode == 1 ? 8 : 40, timeInSamples);
+        }
     }
+
+    if (p.timingHumanizeMs > 0.01f)
+        timeInSamples += static_cast<int64_t>(std::llround(std::abs(nextRandom()) * p.timingHumanizeMs * 0.001 * currentSampleRate));
 
     auto *voice = allocateVoice();
     if (voice == nullptr)
@@ -2731,13 +2981,11 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
 
     crosstalk.triggerSympatheticHit(runtime.piece, velocity);
 
-    const auto &p = channelParams[static_cast<size_t>(instrument)];
-    if (p.muted)
-        return;
-
     // Apply the per-hit velocity response. The eight-point curve is the
     // editable version; the enum presets remain as quick starting points.
     float effectiveVel = std::clamp(velocity, 0.0f, 1.0f);
+    if (p.velocityHumanize > 0.001f)
+        effectiveVel = std::clamp(effectiveVel + nextRandom() * 0.22f * p.velocityHumanize, 0.0f, 1.0f);
 
     if (p.useCustomVelocityCurve)
     {
@@ -2771,7 +3019,7 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
     const auto hitIndex = chooseHit(instrument, effectiveVel);
     const auto &hit = runtime.hits[static_cast<size_t>(hitIndex)];
 
-    float pitch = p.pitch;
+    float pitch = p.pitch + hit.tuneSemitones;
     float level = velocityWithCurve(effectiveVel, globals.velCurve);
 
     if (globals.humanize > 0.0f)
@@ -2801,6 +3049,7 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
     voice->velocity = std::clamp(level, 0.0f, 2.0f);
     voice->pitchSemitones = pitch;
     voice->startedAt = timeInSamples;
+    voice->startAt = timeInSamples;
     voice->endsAt = 0;
     voice->chokeFadeSamples = 0;
     voice->chokeStartSample = 0;
@@ -2810,7 +3059,7 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
     voice->attackShape = p.attackAmount;
     voice->attackShapeWindow = std::max(1, static_cast<int>(0.020 * currentSampleRate));
 
-    voice->startSkip = std::max<int64_t>(0, timeInSamples - sampleClock);
+    voice->startSkip = 0;
 
     const auto naturalEnd =
         timeInSamples + static_cast<int64_t>(static_cast<double>(hit.numFrames) / voice->pitchRatio);
@@ -2827,10 +3076,14 @@ void Sampler::triggerVoice(int instrument, int note, float velocity, int64_t tim
     pushHitEvent({instrument, note, voice->velocity, pitch});
 }
 
-void Sampler::chokeInstrument(int instrument, int64_t fadeMs, int64_t timeInSamples, int64_t skipStartedAt)
+void Sampler::chokeInstrument(int instrument, int64_t fadeMs, int64_t timeInSamples, int64_t skipStartedAt,
+                              int64_t graceMs)
 {
     const auto fadeSamples =
         std::max<int64_t>(16, static_cast<int64_t>(static_cast<double>(fadeMs) * currentSampleRate * 0.001));
+    const auto graceSamples =
+        std::max<int64_t>(0, static_cast<int64_t>(static_cast<double>(graceMs) * currentSampleRate * 0.001));
+    const auto fadeStart = timeInSamples + graceSamples;
 
     for (auto &voicePtr : pool.voices)
     {
@@ -2839,9 +3092,12 @@ void Sampler::chokeInstrument(int instrument, int64_t fadeMs, int64_t timeInSamp
         if (v.active && v.instrument == instrument
             && (skipStartedAt < 0 || v.startedAt != skipStartedAt))
         {
-            v.endsAt = timeInSamples + fadeSamples;
+            // Do not postpone a fade that is already scheduled to finish sooner.
+            if (v.endsAt > 0 && v.chokeFadeSamples > 0 && v.endsAt <= fadeStart + fadeSamples)
+                continue;
+            v.chokeStartSample = fadeStart;
             v.chokeFadeSamples = fadeSamples;
-            v.chokeStartSample = timeInSamples;
+            v.endsAt = fadeStart + fadeSamples;
         }
     }
 }
@@ -2924,7 +3180,7 @@ void Sampler::setHiHatPedal(float pedalValue) noexcept
             openHatRinging = true;
 
     if (chokedOpenHat)
-        chokeOpenHiHats(20, sampleClock);
+        chokeOpenHiHats(45, sampleClock);
 
     // Firm downward foot stomp: trigger pedal chick, but not when the same
     // movement is already choking a ringing open hat. On kits with a loud foot
@@ -2950,9 +3206,9 @@ void Sampler::setHiHatPedal(float pedalValue) noexcept
         {
             // Choke previous chick sound
             if (hiHat.pedal >= 0)
-                chokeInstrument(hiHat.pedal, 15, sampleClock);
+                chokeInstrument(hiHat.pedal, 35, sampleClock);
             if (hiHat.closed >= 0)
-                chokeInstrument(hiHat.closed, 15, sampleClock);
+                chokeInstrument(hiHat.closed, 35, sampleClock);
 
             // Ring open splash articulation
             const int splashInst = hiHat.splash >= 0 ? hiHat.splash : (hiHat.open >= 0 ? hiHat.open : hiHat.open1);
@@ -3219,6 +3475,9 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                 continue;
             }
 
+            if (v.startAt >= sampleClock + numSamples)
+                continue;
+
             const auto &p = channelParams[static_cast<size_t>(v.instrument)];
             if (p.muted)
                 continue;
@@ -3276,12 +3535,13 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
             // linear interpolation. Drums do not need cubic interpolation for
             // a pure sample-rate change; this avoids four random reads per
             // output sample on 16/21-mic kits.
-            const bool rateOnly = shifting && std::abs(v.pitchSemitones) < 0.01f;
+            const bool rateOnly = shifting && std::abs(v.pitchSemitones) < 0.75f;
             const auto resamplePos = static_cast<int64_t>(std::floor(v.position));
             const auto sourceFrames =
                 static_cast<int>(std::ceil(std::max(0, numSamples - 1) * v.pitchRatio)) + 3;
             const bool shaped = std::abs(v.attackShape) > 0.001f;
             const bool canBlockResample = rateOnly && allUnitRate && !fading && v.endsAt == 0 && first == 0
+                                          && v.startAt <= sampleClock
                                           && !hasAuxBus && !shaped
                                           && sourceFrames > 0
                                           && static_cast<size_t>(sourceFrames) <= v.mixL.size();
@@ -3382,6 +3642,7 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
             // case for every sustained tail and is much cheaper on 16/21-mic kits.
             const bool steadyPosition = std::abs(v.position - std::floor(v.position)) < 1.0e-9;
             const bool canBlockMix = !shifting && allUnitRate && !fading && v.endsAt == 0 && first == 0
+                                     && v.startAt <= sampleClock
                                      && !hasAuxBus && !shaped
                                      && steadyPosition
                                      && static_cast<size_t>(numSamples) <= v.mixL.size();
@@ -3475,6 +3736,8 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
 
             for (int i = 0; i < numSamples; ++i)
             {
+                if (sampleClock + i < v.startAt)
+                    continue;
                 if (v.position >= static_cast<double>(hit.numFrames))
                 {
                     v.active = false;
@@ -3553,17 +3816,30 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                                 continue;
                         }
 
-                        const float y0 = channelRef.handle.readSample(pos - 1, channelRef.channel);
-                        const float y1 = channelRef.handle.readSample(pos, channelRef.channel);
-                        const float y2 = channelRef.handle.readSample(pos + 1, channelRef.channel);
-                        const float y3 = channelRef.handle.readSample(pos + 2, channelRef.channel);
+                        float sample;
+                        if (std::abs(v.pitchSemitones) > 1.0f)
+                        {
+                            sample = readWindowedSincSample(channelRef.handle, channelRef.channel, channelPosition);
+                        }
+                        else
+                        {
+                            const float y0 = channelRef.handle.readSample(pos - 1, channelRef.channel);
+                            const float y1 = channelRef.handle.readSample(pos, channelRef.channel);
+                            const float y2 = channelRef.handle.readSample(pos + 1, channelRef.channel);
+                            const float y3 = channelRef.handle.readSample(pos + 2, channelRef.channel);
 
-                        const float c1 = 0.5f * (y2 - y0);
-                        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-                        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-                        const float sample = ((c3 * t + c2) * t + c1) * t + y1;
+                            const float c1 = 0.5f * (y2 - y0);
+                            const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+                            const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+                            sample = ((c3 * t + c2) * t + c1) * t + y1;
+                        }
 
-                        const float effGain = gain * bleedGain;
+                        const float envGain = micIdx >= 0 && micIdx < numMics
+                                                  ? micEnvelopeGain(micChannels[static_cast<size_t>(micIdx)]->params,
+                                                                    (sampleClock + i) - v.startedAt,
+                                                                    currentSampleRate)
+                                                  : 1.0f;
+                        const float effGain = gain * bleedGain * envGain;
 
                         if (hasAuxBus)
                         {
@@ -3635,7 +3911,12 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                         }
 
                         const float sample = channelRef.handle.readSample(pos, channelRef.channel);
-                        const float effGain = gain * bleedGain;
+                        const float envGain = micIdx >= 0 && micIdx < numMics
+                                                  ? micEnvelopeGain(micChannels[static_cast<size_t>(micIdx)]->params,
+                                                                    (sampleClock + i) - v.startedAt,
+                                                                    currentSampleRate)
+                                                  : 1.0f;
+                        const float effGain = gain * bleedGain * envGain;
 
                         if (hasAuxBus)
                         {
@@ -3821,9 +4102,9 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
             // Output bus routing
             if (factoryPieceMode)
             {
-                // Direct output routing bypasses the sums and Mix bus entirely.
-                // If the chosen host bus is unavailable, the strip stays silent
-                // rather than leaking back into the internal sums.
+                // Direct output routing bypasses the sums and Mix bus when the
+                // host provides that bus. Hosts with only a main stereo output
+                // (including the standalone app) fall back to the internal sums.
                 int directBus = state.params.outputBus;
                 if (outputMode == OutputMode::multiEasy)
                     directBus = 0;
@@ -3832,15 +4113,14 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                 else if (outputMode == OutputMode::full)
                     directBus = m + 1;
 
-                const bool routingToSums = directBus <= 0;
+                const bool directAvailable = directBus > 0 && directBus < totalBuses
+                                             && output[directBus * 2] != nullptr
+                                             && output[directBus * 2 + 1] != nullptr;
+                const bool routingToSums = !directAvailable;
                 if (!routingToSums)
                 {
-                    if (directBus < totalBuses && output[directBus * 2] != nullptr
-                        && output[directBus * 2 + 1] != nullptr)
-                    {
-                        juce::FloatVectorOperations::add(output[directBus * 2], sL, numSamples);
-                        juce::FloatVectorOperations::add(output[directBus * 2 + 1], sR, numSamples);
-                    }
+                    juce::FloatVectorOperations::add(output[directBus * 2], sL, numSamples);
+                    juce::FloatVectorOperations::add(output[directBus * 2 + 1], sR, numSamples);
                 }
                 else
                 {
@@ -3856,7 +4136,11 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
             else
             {
                 const int targetBus = (totalBuses > 1) ? std::clamp(p.outputBus, 0, totalBuses - 1) : 0;
-                if (targetBus == 0 || !multiOutMode.load() || p.sendToMaster)
+                const bool multiOutActive = multiOutMode.load();
+                const bool auxAvailable = targetBus > 0 && targetBus < totalBuses
+                                          && output[targetBus * 2] != nullptr
+                                          && output[targetBus * 2 + 1] != nullptr;
+                if (targetBus == 0 || !multiOutActive || p.sendToMaster || !auxAvailable)
                 {
                     if (output[0] != nullptr)
                         juce::FloatVectorOperations::add(output[0], sL, numSamples);
@@ -3864,12 +4148,10 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                         juce::FloatVectorOperations::add(output[1], sR, numSamples);
                 }
 
-                if (multiOutMode.load() && totalBuses > 1 && targetBus > 0)
+                if (multiOutActive && auxAvailable && targetBus > 0)
                 {
-                    if (output[targetBus * 2] != nullptr)
-                        juce::FloatVectorOperations::add(output[targetBus * 2], sL, numSamples);
-                    if (output[targetBus * 2 + 1] != nullptr)
-                        juce::FloatVectorOperations::add(output[targetBus * 2 + 1], sR, numSamples);
+                    juce::FloatVectorOperations::add(output[targetBus * 2], sL, numSamples);
+                    juce::FloatVectorOperations::add(output[targetBus * 2 + 1], sR, numSamples);
                 }
             }
         }
@@ -4039,6 +4321,9 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                 continue;
             }
 
+            if (v.startAt >= sampleClock + numSamples)
+                continue;
+
             const auto &p = channelParams[static_cast<size_t>(v.instrument)];
             if (p.muted)
                 continue;
@@ -4051,6 +4336,8 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
 
             for (int i = 0; i < numSamples; ++i)
             {
+                if (sampleClock + i < v.startAt)
+                    continue;
                 if (v.position >= static_cast<double>(hit.numFrames))
                     break;
                 float sampleL = 0.0f, sampleR = 0.0f;
@@ -4061,15 +4348,24 @@ void Sampler::render(float *const *output, int numOutputChannels, int numSamples
                     const float t = static_cast<float>(v.position - static_cast<double>(pos));
                     for (const auto &channelRef : hit.channels)
                     {
-                        const float y0 = channelRef.handle.readSample(pos - 1, channelRef.channel);
-                        const float y1 = channelRef.handle.readSample(pos, channelRef.channel);
-                        const float y2 = channelRef.handle.readSample(pos + 1, channelRef.channel);
-                        const float y3 = channelRef.handle.readSample(pos + 2, channelRef.channel);
+                        const double channelPosition = v.position * channelRef.rateScale;
+                        float sample;
+                        if (std::abs(v.pitchSemitones) > 1.0f)
+                        {
+                            sample = readWindowedSincSample(channelRef.handle, channelRef.channel, channelPosition);
+                        }
+                        else
+                        {
+                            const float y0 = channelRef.handle.readSample(pos - 1, channelRef.channel);
+                            const float y1 = channelRef.handle.readSample(pos, channelRef.channel);
+                            const float y2 = channelRef.handle.readSample(pos + 1, channelRef.channel);
+                            const float y3 = channelRef.handle.readSample(pos + 2, channelRef.channel);
 
-                        const float c1 = 0.5f * (y2 - y0);
-                        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-                        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-                        const float sample = ((c3 * t + c2) * t + c1) * t + y1;
+                            const float c1 = 0.5f * (y2 - y0);
+                            const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+                            const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+                            sample = ((c3 * t + c2) * t + c1) * t + y1;
+                        }
 
                         sampleL += sample * channelRef.gainL;
                         sampleR += sample * channelRef.gainR;

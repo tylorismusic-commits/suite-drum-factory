@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.9 - 2026-12-18
+
+- Added the **Suite Drum Factory standalone application** (installed locally as
+  `suite-drum-factory`) alongside the VST3 and LV2 plugins, with the new Factory
+  app icon used for the window, app launcher and release packaging.
+- Added the **ENV page** to the Factory insert rack: Attack, Hold and Decay
+  controls with a live graphical envelope display, accessible from the new
+  **ENV** button beside Close. Removed the old Factory Channel FX button.
+- Fixed the Factory compressor gain-reduction meter and retuned the factory mix
+  presets to remove excessive drive/distortion.
+- Reworked the Glorp Channel FX popup so all five rows of knobs and labels fit
+  cleanly; lifted and spaced the **FEEL / HUMANIZE** popup heading.
+- Tamed **Tune Spread** to 0–0.6 semitones (minimum off, maximum matching the
+  previous 0.6 setting), extended the faster resampling path for subtle detune,
+  and fixed zero-time envelope attack clicks.
+- Made cymbal retrigger/crossfade and continuous hi-hat fades more natural:
+  previous hits briefly ring through the next attack before fading, avoiding
+  piled-up energy when spammed while keeping shell retriggering tight.
+- Added the in-plugin insert preset folder browser with ready-made per-effect
+  presets, discrete 3-step ladder controls for reverb and drive modes, and
+  main-output fallback for multi-out configurations on stereo-only devices.
+- MIDI browser: piano-roll loop previews, loop-level BPM/time-signature
+  filtering, look-ahead sample-accurate audition scheduling, Back to Kit no
+  longer stopping playback, and additional Halpern / Invasion / New GGD maps.
+- Performance and stability: pre-warmed sample reads outside the render lock,
+  isolated factory calibration from prior mix state, guarded UI-scale popups,
+  and removed realtime-path clutter.
+
 ## 0.1.8 - 2026-11-28
 
 - Fix the instrument BLEED knob keeping its dark-theme colours after switching
